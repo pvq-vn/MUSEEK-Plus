@@ -1,0 +1,323 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import java.lang.String?>
+<?import javafx.geometry.Insets?>
+<?import javafx.geometry.Rectangle2D?>
+<?import javafx.scene.control.Button?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.Slider?>
+<?import javafx.scene.image.Image?>
+<?import javafx.scene.image.ImageView?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.Region?>
+<?import javafx.scene.layout.StackPane?>
+<?import javafx.scene.layout.VBox?>
+<?import javafx.scene.text.Font?>
+
+<HBox fx:id="bottomPlayerBar" alignment="CENTER" prefHeight="75.0" prefWidth="900.0" styleClass="border-top" stylesheets="@Style.css" xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1" fx:controller="com.PlaybackController">
+    <padding>
+        <Insets left="10.0" right="10.0" />
+    </padding>
+    <children>
+        <HBox alignment="CENTER_LEFT" prefHeight="74.0" prefWidth="370.0">
+            <children>
+                <ImageView fx:id="miniThumbView" fitHeight="63.0" fitWidth="71.0" pickOnBounds="true" preserveRatio="true">
+                    <image>
+                        <Image url="@icons/logo.png" />
+                    </image>
+                </ImageView>
+                <VBox alignment="CENTER_LEFT" prefHeight="45.0" prefWidth="130.0" HBox.hgrow="NEVER">
+                    <children>
+                        <Label fx:id="currentSongLabel" text="Tên bài hát" textFill="#fdfdfd">
+                            <font>
+                                <Font name="System Bold" size="12.0" />
+                            </font>
+                        </Label>
+                        <Label fx:id="currentArtistLabel" text="Nghệ sĩ">
+                            <font>
+                                <Font size="11.0" />
+                            </font>
+                        </Label>
+                    </children>
+                    <padding>
+                        <Insets left="5.0" />
+                    </padding>
+                    <HBox.margin>
+                        <Insets right="10.0" />
+                    </HBox.margin>
+                </VBox>
+                <HBox alignment="CENTER" prefHeight="74.0" prefWidth="117.0" spacing="10.0" HBox.hgrow="NEVER">
+                    <children>
+                        <StackPane minHeight="25.0" minWidth="25.0" prefHeight="25.0" prefWidth="25.0">
+                            <children>
+                                <Button fx:id="likeBtn" alignment="CENTER" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" onAction="#handleLike" prefHeight="25.0" prefWidth="25.0" visible="false">
+                                    <graphic>
+                                        <ImageView fitHeight="30.0" fitWidth="25.0" pickOnBounds="true" preserveRatio="true">
+                                            <image>
+                                                <Image url="@icons/heart.png" />
+                                            </image>
+                                            <viewport>
+                                                <Rectangle2D height="680.0" minX="700.0" minY="250.0" width="720.0" />
+                                            </viewport>
+                                        </ImageView>
+                                    </graphic>
+                                    <padding>
+                                        <Insets top="2.0" />
+                                    </padding>
+                                </Button>
+                                <Button fx:id="onLikeBtn" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" prefHeight="25.0" prefWidth="25.0">
+                                    <graphic>
+                                        <ImageView fitHeight="33.0" fitWidth="28.0" pickOnBounds="true" preserveRatio="true">
+                                            <image>
+                                                <Image url="@icons/onHeart.png" />
+                                            </image>
+                                            <viewport>
+                                                <Rectangle2D height="674.0" minX="695.0" minY="245.0" width="717.0" />
+                                            </viewport>
+                                        </ImageView>
+                                    </graphic>
+                                </Button>
+                            </children>
+                        </StackPane>
+                        <Button fx:id="shareBtn" alignment="CENTER" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" prefHeight="25.0" prefWidth="25.0">
+                            <graphic>
+                                <ImageView fitHeight="25.0" fitWidth="25.0" pickOnBounds="true" preserveRatio="true">
+                                    <image>
+                                        <Image url="@icons/share.png" />
+                                    </image>
+                                    <viewport>
+                                        <Rectangle2D height="640.0" minX="809.0" minY="247.0" width="588.0" />
+                                    </viewport>
+                                </ImageView>
+                            </graphic>
+                            <HBox.margin>
+                                <Insets right="2.0" />
+                            </HBox.margin>
+                        </Button>
+                        <Button fx:id="addToPlaylistBtn" alignment="CENTER" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" onAction="#handleAddToPlaylist" prefHeight="25.0" prefWidth="25.0">
+                            <graphic>
+                                <ImageView fitHeight="34.0" fitWidth="27.0" pickOnBounds="true" preserveRatio="true">
+                                    <image>
+                                        <Image url="@icons/plus.png" />
+                                    </image>
+                                    <viewport>
+                                        <Rectangle2D height="735.0" minX="682.0" minY="206.0" width="742.0" />
+                                    </viewport>
+                                </ImageView>
+                            </graphic>
+                            <padding>
+                                <Insets left="1.0" />
+                            </padding>
+                        </Button>
+                    </children>
+                </HBox>
+            </children>
+        </HBox>
+        <Region prefHeight="74.0" prefWidth="91.0" HBox.hgrow="ALWAYS" />
+        <VBox alignment="CENTER" maxWidth="-Infinity" minHeight="25.0" minWidth="-Infinity" prefHeight="74.0" prefWidth="546.0" spacing="5.0" HBox.hgrow="NEVER">
+            <children>
+                <HBox alignment="CENTER" prefHeight="31.0" prefWidth="365.0" spacing="40.0">
+                    <children>
+                        <StackPane minHeight="25.0" minWidth="25.0" prefHeight="25.0" prefWidth="25.0">
+                            <children>
+                                <Button fx:id="shuffleButton" minHeight="25.0" minWidth="25.0" prefHeight="25.0" prefWidth="25.0" styleClass="control-icon">
+                                    <graphic>
+                                        <ImageView fitHeight="27.0" fitWidth="41.0" pickOnBounds="true" preserveRatio="true">
+                                            <image>
+                                                <Image url="@icons/shuffle.png" />
+                                            </image>
+                                            <viewport>
+                                                <Rectangle2D height="767.0" minX="946.0" minY="392.0" width="974.0" />
+                                            </viewport>
+                                        </ImageView>
+                                    </graphic>
+                                    <padding>
+                                        <Insets right="1.0" />
+                                    </padding>
+                                </Button>
+                                <Button fx:id="onShuffleBtn" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" prefHeight="25.0" prefWidth="25.0">
+                                    <graphic>
+                                        <ImageView fitHeight="42.0" fitWidth="32.0" pickOnBounds="true" preserveRatio="true">
+                                            <image>
+                                                <Image url="@icons/onShuffle.png" />
+                                            </image>
+                                            <viewport>
+                                                <Rectangle2D height="577.0" minX="712.0" minY="282.0" width="723.0" />
+                                            </viewport>
+                                        </ImageView>
+                                    </graphic>
+                                </Button>
+                            </children>
+                        </StackPane>
+                        <Button fx:id="prevButton" minHeight="25.0" minWidth="25.0" prefHeight="25.0" prefWidth="25.0" styleClass="control-icon">
+                            <graphic>
+                                <ImageView fitHeight="38.0" fitWidth="39.0" pickOnBounds="true" preserveRatio="true">
+                                    <image>
+                                        <Image url="@icons/forward.png" />
+                                    </image>
+                                    <viewport>
+                                        <Rectangle2D height="610.0" minX="724.0" minY="270.0" width="671.0" />
+                                    </viewport>
+                                </ImageView>
+                            </graphic>
+                        </Button>
+                        <StackPane minHeight="30.0" minWidth="30.0" prefHeight="30.0" prefWidth="30.0">
+                            <children>
+                                <Button fx:id="playButton" minHeight="30.0" minWidth="30.0" prefHeight="30.0" prefWidth="30.0" styleClass="play-pause-btn" visible="false">
+                                    <graphic>
+                                        <ImageView fitHeight="74.0" fitWidth="153.0" pickOnBounds="true" preserveRatio="true">
+                                            <image>
+                                                <Image url="@icons/play.png" />
+                                            </image>
+                                        </ImageView>
+                                    </graphic>
+                                    <padding>
+                                        <Insets right="2.0" />
+                                    </padding>
+                                </Button>
+                                <Button fx:id="pauseButton" minHeight="30.0" minWidth="30.0" mnemonicParsing="false" prefHeight="30.0" prefWidth="30.0" StackPane.alignment="CENTER">
+                                    <graphic>
+                                        <ImageView fitHeight="36.0" fitWidth="40.0" pickOnBounds="true" preserveRatio="true">
+                                            <image>
+                                                <Image url="@icons/pause.png" />
+                                            </image>
+                                            <viewport>
+                                                <Rectangle2D height="564.0" minX="802.0" minY="294.0" width="504.0" />
+                                            </viewport>
+                                        </ImageView>
+                                    </graphic>
+                                    <padding>
+                                        <Insets left="3.0" />
+                                    </padding>
+                                </Button>
+                            </children>
+                        </StackPane>
+                        <Button fx:id="nextButton" minHeight="25.0" minWidth="25.0" prefHeight="25.0" prefWidth="25.0" styleClass="control-icon">
+                            <graphic>
+                                <ImageView fitHeight="48.0" fitWidth="38.0" pickOnBounds="true" preserveRatio="true">
+                                    <image>
+                                        <Image url="@icons/next.png" />
+                                    </image>
+                                    <viewport>
+                                        <Rectangle2D height="631.0" minX="718.0" minY="262.0" width="670.0" />
+                                    </viewport>
+                                </ImageView>
+                            </graphic>
+                        </Button>
+                        <StackPane minHeight="25.0" minWidth="25.0" prefHeight="25.0" prefWidth="25.0">
+                            <children>
+                                <Button fx:id="repeatButton" minHeight="25.0" minWidth="25.0" prefHeight="25.0" prefWidth="25.0" styleClass="control-icon">
+                                    <graphic>
+                                        <ImageView fitHeight="30.0" fitWidth="38.0" pickOnBounds="true" preserveRatio="true">
+                                            <image>
+                                                <Image url="@icons/repeat.png" />
+                                            </image>
+                                            <viewport>
+                                                <Rectangle2D height="873.0" minX="868.0" minY="335.0" width="1067.0" />
+                                            </viewport>
+                                        </ImageView>
+                                    </graphic>
+                                </Button>
+                                <Button fx:id="onRepeatBtn" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" prefHeight="25.0" prefWidth="25.0">
+                                    <graphic>
+                                        <ImageView fitHeight="81.0" fitWidth="37.0" pickOnBounds="true" preserveRatio="true">
+                                            <image>
+                                                <Image url="@icons/onRepeat.png" />
+                                            </image>
+                                            <viewport>
+                                                <Rectangle2D height="636.0" minX="662.0" minY="252.0" width="781.0" />
+                                            </viewport>
+                                        </ImageView>
+                                    </graphic>
+                                </Button>
+                            </children>
+                        </StackPane>
+                    </children>
+                </HBox>
+                <HBox alignment="CENTER" maxWidth="-Infinity" prefHeight="14.0" prefWidth="586.0">
+                    <children>
+                        <Label fx:id="currentTimeLbl" styleClass="time-label" text="00:00" />
+                        <Slider fx:id="progressSlider" maxWidth="-Infinity" prefHeight="12.0" prefWidth="487.0" HBox.hgrow="SOMETIMES" />
+                        <Label fx:id="totalTimeLbl" styleClass="time-label" text="00:00" />
+                    </children>
+                </HBox>
+            </children>
+        </VBox>
+        <Region prefHeight="74.0" prefWidth="76.0" HBox.hgrow="ALWAYS" />
+        <HBox alignment="CENTER_RIGHT" prefWidth="370.0" spacing="15.0" HBox.hgrow="NEVER">
+            <children>
+                <Button fx:id="mvBtn" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" prefHeight="25.0" prefWidth="25.0">
+                    <graphic>
+                        <ImageView fitHeight="33.0" fitWidth="38.0" pickOnBounds="true" preserveRatio="true">
+                            <image>
+                                <Image url="@icons/MV.png" />
+                            </image>
+                            <viewport>
+                                <Rectangle2D height="455.0" minX="710.0" minY="349.0" width="701.0" />
+                            </viewport>
+                        </ImageView>
+                    </graphic>
+                    <padding>
+                        <Insets left="1.0" top="2.0" />
+                    </padding>
+                    <HBox.margin>
+                        <Insets right="10.0" />
+                    </HBox.margin>
+                </Button>
+                <Button fx:id="lyricsBtn" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" prefHeight="25.0" prefWidth="25.0">
+                    <graphic>
+                        <ImageView fitHeight="31.0" fitWidth="31.0" pickOnBounds="true" preserveRatio="true">
+                            <image>
+                                <Image url="@icons/lyrics.png" />
+                            </image>
+                            <viewport>
+                                <Rectangle2D height="611.0" minX="695.0" minY="262.0" width="702.0" />
+                            </viewport>
+                        </ImageView>
+                    </graphic>
+                    <HBox.margin>
+                        <Insets right="5.0" />
+                    </HBox.margin>
+                    <padding>
+                        <Insets top="2.0" />
+                    </padding>
+                </Button>
+                <StackPane minHeight="15.0" minWidth="15.0" prefHeight="15.0" prefWidth="15.0">
+                    <children>
+                        <Button fx:id="volumeBtn" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" prefHeight="25.0" prefWidth="25.0">
+                            <graphic>
+                                <ImageView fitHeight="24.0" fitWidth="29.0" pickOnBounds="true" preserveRatio="true">
+                                    <image>
+                                        <Image url="@icons/volume.png" />
+                                    </image>
+                                    <viewport>
+                                        <Rectangle2D height="546.0" minX="727.0" minY="303.0" width="652.0" />
+                                    </viewport>
+                                </ImageView>
+                            </graphic>
+                            <padding>
+                                <Insets top="2.0" />
+                            </padding>
+                        </Button>
+                        <Button fx:id="mutedBtn" alignment="CENTER" minHeight="25.0" minWidth="25.0" mnemonicParsing="false" prefHeight="25.0" prefWidth="25.0" visible="false">
+                            <graphic>
+                                <ImageView fitHeight="32.0" fitWidth="33.0" pickOnBounds="true" preserveRatio="true">
+                                    <image>
+                                        <Image url="@icons/mute.png" />
+                                    </image>
+                                    <viewport>
+                                        <Rectangle2D height="558.0" minX="726.0" minY="290.0" width="764.0" />
+                                    </viewport>
+                                </ImageView>
+                            </graphic>
+                            <StackPane.margin>
+                                <Insets top="2.0" />
+                            </StackPane.margin>
+                        </Button>
+                    </children>
+                </StackPane>
+                <Slider fx:id="volumeSlider" onSwipeLeft="#handleVolumeDown" onSwipeRight="#handleVolumeUp" prefHeight="12.0" prefWidth="96.0" value="50.0" />
+            </children>
+        </HBox>
+    </children>
+</HBox>

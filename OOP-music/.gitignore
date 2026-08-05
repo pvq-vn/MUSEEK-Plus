@@ -1,0 +1,18 @@
+*.class
+bin/
+out/
+.vscode/
+*.log
+.DS_Store
+Thumbs.db
+*.zip
+*.rar
+*.xml
+target/
+# Runtime data
+data/
+*.mp3
+
+# Temporary files
+patch.diff
+Playlist_head.java
