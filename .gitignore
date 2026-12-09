@@ -1,9 +1,14 @@
-target/
-.idea/
-.vscode/
-*.class
-*.log
-
-# OS
+node_modules/
+server/data/*.db
+server/data/*.db-wal
+server/data/*.db-shm
+server/data/*.sqlite*
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
 .DS_Store
-Thumbs.db
+*.log
+.env
+.idea/
+*.iml

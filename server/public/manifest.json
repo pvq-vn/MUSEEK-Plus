@@ -1,0 +1,9 @@
+{
+  "name": "MUSEEK+",
+  "short_name": "MUSEEK+",
+  "description": "Unlimited MVC Music Player with YouTube Watch History & Smart Least-Played Shuffle",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0e1118",
+  "theme_color": "#e11d48"
+}

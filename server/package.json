@@ -1,0 +1,17 @@
+{
+  "name": "museek-plus-server",
+  "version": "1.0.0",
+  "description": "MUSEEK+ Unlimited MVC Music Server & Web App",
+  "type": "module",
+  "main": "src/app.js",
+  "scripts": {
+    "start": "node src/app.js",
+    "dev": "node --watch src/app.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "youtubei.js": "^18.0.0"
+  }
+}

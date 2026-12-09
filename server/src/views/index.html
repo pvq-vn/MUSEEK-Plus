@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem('color-scheme') ?? 'light dark';
+    } catch {}
+  </script>
+  <title>MUSEEK+ • Nghe nhạc không giới hạn &amp; Đồng bộ YouTube</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Sidebar (Desktop) / Bottom Nav (Mobile) -->
+    <aside class="sidebar scroller" aria-label="Điều hướng chính">
+      <div class="brand-row">
+        <div class="brand-logo" aria-hidden="true">M+</div>
+        <div>
+          <span class="brand-title">MUSEEK+</span>
+          <span class="brand-sub">Unlimited MVC Player</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="Mục chính">
+        <button type="button" class="nav-btn is-active" data-nav="library">
+          <span class="nav-icon" aria-hidden="true">♫</span>
+          <span>Thư viện Playlist</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="search">
+          <span class="nav-icon" aria-hidden="true">⌕</span>
+          <span>Tìm kiếm &amp; Thêm Link</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="queue">
+          <span class="nav-icon" aria-hidden="true">☰</span>
+          <span>Đang phát (Queue)</span>
+          <span class="badge" id="nav-queue-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-nav="accounts">
+          <span class="nav-icon" aria-hidden="true">◎</span>
+          <span>Tài khoản &amp; Lịch sử</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="sidebar-section-header">
+          <h2>Playlist không giới hạn</h2>
+          <button type="button" class="icon-btn" id="btn-open-create-pl" title="Tạo playlist mới" aria-label="Tạo playlist mới">+</button>
+        </div>
+        <div class="sidebar-quick-actions">
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-open-import">Import Link</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-open-merge">Nối Playlist</button>
+        </div>
+        <ul id="sidebar-playlist-list" class="sidebar-playlists scroller"></ul>
+      </div>
+    </aside>
+
+    <!-- Main Content Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="page-title" class="page-title">Thư viện Playlist</h1>
+          <span id="yt-connection-pill" class="status-pill is-off" title="Trạng thái đồng bộ lịch sử YouTube">YT: Chưa kết nối</span>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-theme-toggle" aria-label="Chuyển giao diện sáng/tối">
+            <span class="theme-icon-light" aria-hidden="true">☀</span>
+            <span class="theme-icon-dark" aria-hidden="true">☾</span>
+            <span class="visually-hidden theme-label-light">Chuyển sang giao diện tối</span>
+            <span class="visually-hidden theme-label-dark">Chuyển sang giao diện sáng</span>
+          </button>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-open-settings" aria-label="Cài đặt">⚙ Cài đặt</button>
+        </div>
+      </header>
+
+      <main class="main-content scroller" id="main-content">
+        <div id="global-sync-banner" class="url-banner hidden" aria-live="polite">
+          <div>
+            <strong id="sync-banner-title">Đang đồng bộ playlist...</strong>
+            <p id="sync-banner-meta" class="muted"></p>
+          </div>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-dismiss-sync-banner">Ẩn</button>
+        </div>
+
+        <!-- VIEW 1: LIBRARY & PLAYLIST DETAIL -->
+        <section id="view-library" class="view-section is-active" aria-label="Thư viện Playlist">
+          <div id="library-overview">
+            <div class="section-toolbar">
+              <div>
+                <p class="muted">Lưu trữ vượt mốc 5.000 bài của YouTube • Mỗi bài mới bắt đầu với 0 lượt nghe</p>
+              </div>
+              <div class="toolbar-buttons">
+                <button type="button" class="btn btn-primary" id="btn-lib-import">+ Nhập Link Playlist / Bài hát</button>
+                <button type="button" class="btn btn-secondary" id="btn-lib-create">Tạo Playlist</button>
+                <button type="button" class="btn btn-secondary" id="btn-lib-multiselect">☑ Chọn nhiều</button>
+                <button type="button" class="btn btn-secondary" id="btn-lib-merge">Nối các Playlist</button>
+              </div>
+            </div>
+            <div id="library-multiselect-bar" class="multiselect-bar hidden" aria-live="polite">
+              <div class="multiselect-bar-left">
+                <button type="button" class="btn btn-sm btn-ghost" id="btn-ms-cancel">✕ Hủy</button>
+                <strong id="ms-selected-count">Đã chọn 0 playlist</strong>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-ms-select-all">Chọn tất cả</button>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-ms-merge" disabled>⇄ Nối</button>
+                <button type="button" class="btn btn-sm btn-danger-outline" id="btn-ms-delete" disabled>🗑 Xóa</button>
+              </div>
+            </div>
+            <div id="playlist-grid" class="playlist-grid"></div>
+          </div>
+
+          <div id="playlist-detail" class="playlist-detail hidden">
+            <div class="detail-header-card">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-back-library">← Quay lại thư viện</button>
+              <div class="detail-hero">
+                <img id="detail-cover" class="detail-cover" alt="" src="">
+                <div class="detail-meta">
+                  <span class="pill" id="detail-source-badge">CUSTOM</span>
+                  <h2 id="detail-name">Tên Playlist</h2>
+                  <p id="detail-stats" class="muted">0 bài hát • 0 lượt chưa nghe</p>
+                  <div class="detail-actions">
+                    <button type="button" class="btn btn-primary" id="btn-smart-shuffle-play">
+                      ⇄ Phát ngẫu nhiên thông minh (Ưu tiên ít nghe)
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-ordered-play">
+                      ▶ Phát theo thứ tự đang lọc
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-detail-import-into">
+                      + Thêm bài / Link
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-detail-merge">
+                      ⇄ Nối Playlist
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-detail-enrich" title="Tải thêm lượt xem &amp; ngày phát hành cho bài còn thiếu">
+                      ↻ Cập nhật View/Ngày
+                    </button>
+                    <button type="button" class="btn btn-secondary hidden" id="btn-detail-sync">
+                      ↻ Đồng bộ nguồn
+                    </button>
+                    <button type="button" class="btn btn-danger-outline" id="btn-delete-playlist">
+                      Xóa Playlist
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="filter-bar">
+              <div class="field-inline">
+                <label for="playlist-filter-input" class="visually-hidden">Lọc bài hát trong playlist</label>
+                <input id="playlist-filter-input" type="search" placeholder="Lọc nhanh tên bài hát, nghệ sĩ trong playlist...">
+              </div>
+              <div class="sort-controls">
+                <label for="playlist-sort-select">Sắp xếp:</label>
+                <select id="playlist-sort-select">
+                  <option value="position">Thứ tự gốc</option>
+                  <option value="user_play_count">Lượt nghe của bạn</option>
+                  <option value="added_at">Ngày thêm vào hệ thống</option>
+                  <option value="published_ts">Ngày phát hành</option>
+                  <option value="view_count">Lượt xem (YouTube)</option>
+                  <option value="title">Tên bài hát (A-Z)</option>
+                  <option value="artist">Nghệ sĩ / Kênh</option>
+                  <option value="duration_sec">Thời lượng</option>
+                  <option value="last_played_at">Lần nghe gần nhất</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-sort-dir" data-dir="asc" title="Đảo chiều sắp xếp">↑ Tăng dần</button>
+              </div>
+            </div>
+
+            <div id="tracks-sort-status" role="status" class="visually-hidden"></div>
+            <div class="table-scroll scroller" role="region" tabindex="0" aria-labelledby="tracks-table-caption">
+              <table id="tracks-table" class="tracks-table">
+                <caption id="tracks-table-caption" class="visually-hidden">Danh sách bài hát trong playlist</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" data-type="number" data-sort="position" class="col-pos">
+                      <button type="button" commandfor="tracks-table" command="--sort"># <span class="sort-arrow" aria-hidden="true"></span></button>
+                    </th>
+                    <th scope="col" data-type="text" data-sort="title">
+                      <button type="button" commandfor="tracks-table" command="--sort">Bài hát / Nghệ sĩ <span class="sort-arrow" aria-hidden="true"></span></button>
+                    </th>
+                    <th scope="col" data-type="number" data-sort="user_play_count">
+                      <button type="button" commandfor="tracks-table" command="--sort">Lượt nghe của bạn <span class="sort-arrow" aria-hidden="true"></span></button>
+                    </th>
+                    <th scope="col" data-type="number" data-sort="view_count" class="hide-mobile">
+                      <button type="button" commandfor="tracks-table" command="--sort">Lượt xem <span class="sort-arrow" aria-hidden="true"></span></button>
+                    </th>
+                    <th scope="col" data-type="number" data-sort="published_ts" class="hide-mobile">
+                      <button type="button" commandfor="tracks-table" command="--sort">Phát hành <span class="sort-arrow" aria-hidden="true"></span></button>
+                    </th>
+                    <th scope="col" data-type="number" data-sort="added_at" class="hide-tablet">
+                      <button type="button" commandfor="tracks-table" command="--sort">Ngày thêm <span class="sort-arrow" aria-hidden="true"></span></button>
+                    </th>
+                    <th scope="col" data-type="number" data-sort="duration_sec">
+                      <button type="button" commandfor="tracks-table" command="--sort">Thời lượng <span class="sort-arrow" aria-hidden="true"></span></button>
+                    </th>
+                    <th scope="col" class="col-actions">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="playlist-tracks-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="pagination-bar" id="playlist-pagination">
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-prev-page">← Trang trước</button>
+              <span id="page-indicator" class="muted">Trang 1 / 1</span>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-next-page">Trang sau →</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: SEARCH & MULTI-PLATFORM URL -->
+        <section id="view-search" class="view-section" aria-label="Tìm kiếm nhạc">
+          <form id="search-form" class="search-hero-form">
+            <label for="search-input" class="visually-hidden">Tìm bài hát hoặc dán link YouTube, Spotify, Zing MP3, NCT</label>
+            <input id="search-input" type="search" placeholder="Nhập tên bài hát, ca sĩ hoặc dán link YouTube / YT Music / Spotify / ZingMP3 / NCT..." autocomplete="off">
+            <select id="search-source" aria-label="Nguồn tìm kiếm">
+              <option value="all">YouTube + YT Music</option>
+              <option value="music">YouTube Music</option>
+              <option value="local">Thư viện đã lưu</option>
+            </select>
+            <button type="submit" class="btn btn-primary" id="btn-search-submit">Tìm kiếm</button>
+          </form>
+
+          <div id="search-url-banner" class="url-banner hidden">
+            <div>
+              <strong id="url-banner-title">Đã nhận diện link</strong>
+              <p id="url-banner-meta" class="muted"></p>
+            </div>
+            <button type="button" class="btn btn-primary" id="btn-url-import-now">Lưu thành Playlist</button>
+          </div>
+
+          <div id="search-results-bar" class="search-results-bar hidden">
+            <span id="search-results-count" class="muted">Kết quả tìm kiếm</span>
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-back-to-charts">← Bảng xếp hạng YouTube</button>
+          </div>
+          <div id="search-results" class="search-results-list"></div>
+
+          <!-- YOUTUBE MUSIC CHARTS (charts.youtube.com) -->
+          <section id="charts-section" class="charts-section" aria-label="Bảng xếp hạng YouTube">
+            <div class="charts-header">
+              <div>
+                <h2 class="charts-heading">Bảng xếp hạng YouTube</h2>
+                <p class="muted charts-sub">Dữ liệu chính thức từ charts.youtube.com</p>
+              </div>
+              <div class="charts-controls">
+                <label for="charts-country-select" class="visually-hidden">Chọn quốc gia bảng xếp hạng</label>
+                <select id="charts-country-select" class="charts-country-select" aria-label="Quốc gia bảng xếp hạng">
+                  <option value="VN">Việt Nam</option>
+                  <option value="ZZ">Toàn cầu</option>
+                  <option value="US">Hoa Kỳ</option>
+                  <option value="KR">Hàn Quốc</option>
+                  <option value="JP">Nhật Bản</option>
+                </select>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-charts-refresh" title="Làm mới bảng xếp hạng">↻</button>
+              </div>
+            </div>
+
+            <div id="charts-tablist" class="charts-tablist" role="tablist" aria-label="Danh sách bảng xếp hạng"></div>
+
+            <div id="charts-action-bar" class="charts-action-bar hidden">
+              <div>
+                <strong id="charts-active-title">Bảng xếp hạng</strong>
+                <div id="charts-active-subtitle" class="muted" style="font-size:0.82rem;"></div>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-sm btn-primary" id="btn-charts-play">▶ Phát BXH</button>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-charts-shuffle">⇄ Trộn</button>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-charts-save-pl">+ Lưu Playlist</button>
+              </div>
+            </div>
+
+            <div id="charts-list" class="charts-list" role="tabpanel" tabindex="0"></div>
+          </section>
+        </section>
+
+        <!-- VIEW 3: NOW PLAYING QUEUE (SEPARATED FROM SAVED PLAYLISTS) -->
+        <section id="view-queue" class="view-section" aria-label="Danh sách đang phát">
+          <div class="section-toolbar">
+            <div>
+              <h2>Danh sách đang phát (Tách biệt với Playlist lưu trữ)</h2>
+              <p class="muted">Thêm bài ngay sau bài đang phát hoặc vào cuối hàng đợi mà không làm thay đổi playlist gốc.</p>
+            </div>
+            <div class="toolbar-buttons">
+              <button type="button" class="btn btn-secondary" id="btn-queue-smart-shuffle">⇄ Trộn phần còn lại (Ít nghe nhất)</button>
+              <button type="button" class="btn btn-secondary" id="btn-queue-save-pl">Lưu thành Playlist</button>
+              <button type="button" class="btn btn-danger-outline" id="btn-queue-clear">Xóa hàng đợi</button>
+            </div>
+          </div>
+          <ul id="queue-list" class="queue-list"></ul>
+        </section>
+
+        <!-- VIEW 4: ACCOUNTS & HISTORY -->
+        <section id="view-accounts" class="view-section" aria-label="Tài khoản và lịch sử">
+          <div class="accounts-grid" id="accounts-grid"></div>
+          <div class="history-panel">
+            <div class="section-toolbar">
+              <h3>Lịch sử phát &amp; Đồng bộ vạch đỏ YouTube</h3>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-refresh-history">Làm mới</button>
+            </div>
+            <div id="history-list" class="history-list"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Right Queue Panel (Desktop wide screens) -->
+    <aside class="queue-drawer scroller" aria-label="Hàng đợi phát nhanh">
+      <div class="queue-drawer-header">
+        <h2>Đang phát</h2>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-drawer-shuffle" title="Trộn thông minh các bài ít nghe">⇄ Trộn</button>
+      </div>
+      <ul id="drawer-queue-list" class="drawer-queue-list scroller"></ul>
+    </aside>
+
+    <!-- Bottom Player Bar -->
+    <footer class="player-bar" aria-label="Trình phát nhạc">
+      <div class="player-track-info">
+        <img id="player-thumb" class="player-thumb" src="" alt="" hidden>
+        <div class="player-text">
+          <div id="player-title" class="player-title">Chưa chọn bài hát</div>
+          <div id="player-artist" class="player-artist muted">Chọn bài từ Playlist hoặc Tìm kiếm</div>
+        </div>
+        <span id="player-playcount-badge" class="badge" title="Số lần bạn đã nghe bài này">0 lượt</span>
+      </div>
+
+      <div class="player-center">
+        <div class="player-buttons">
+          <button type="button" class="icon-btn" id="btn-player-shuffle" title="Smart Shuffle (Ưu tiên ít nghe nhất)" aria-label="Phát ngẫu nhiên thông minh">⇄</button>
+          <button type="button" class="icon-btn" id="btn-player-prev" title="Bài trước" aria-label="Bài trước">⏮</button>
+          <button type="button" class="play-main-btn" id="btn-player-playpause" title="Phát / Tạm dừng" aria-label="Phát hoặc tạm dừng">▶</button>
+          <button type="button" class="icon-btn" id="btn-player-next" title="Bài tiếp theo" aria-label="Bài tiếp theo">⏭</button>
+          <button type="button" class="icon-btn" id="btn-player-repeat" title="Chế độ lặp" aria-label="Chế độ lặp">↻</button>
+        </div>
+        <div class="player-progress-row">
+          <span id="player-time-cur" class="time-label">0:00</span>
+          <label for="player-seek" class="visually-hidden">Thanh tua nhạc</label>
+          <input id="player-seek" type="range" min="0" max="100" value="0" step="1">
+          <span id="player-time-dur" class="time-label">0:00</span>
+        </div>
+      </div>
+
+      <div class="player-right">
+        <label for="player-speed-select" class="visually-hidden">Tốc độ phát</label>
+        <select id="player-speed-select" class="player-speed-select" title="Tốc độ phát" aria-label="Tốc độ phát">
+          <option value="0.5">0.5x</option>
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.5x</option>
+          <option value="1.75">1.75x</option>
+          <option value="2">2x</option>
+        </select>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-player-sleep" title="Hẹn giờ tắt nhạc">⏱ Hẹn giờ</button>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-player-mv" title="Bật / Tắt xem MV trực tiếp không quảng cáo">🎬 MV</button>
+        <span id="player-sync-badge" class="sync-badge" title="Trạng thái đồng bộ Watch History &amp; Full Red Bar lên YouTube">Local Only</span>
+        <div class="volume-wrap">
+          <span aria-hidden="true">🔊</span>
+          <label for="player-volume" class="visually-hidden">Âm lượng</label>
+          <input id="player-volume" type="range" min="0" max="1" step="0.05" value="0.9">
+        </div>
+      </div>
+    </footer>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-nav" aria-label="Điều hướng di động">
+      <button type="button" class="mobile-nav-btn is-active" data-nav="library">♫<span>Thư viện</span></button>
+      <button type="button" class="mobile-nav-btn" data-nav="search">⌕<span>Tìm kiếm</span></button>
+      <button type="button" class="mobile-nav-btn" data-nav="queue">☰<span>Hàng đợi</span></button>
+      <button type="button" class="mobile-nav-btn" data-nav="accounts">◎<span>Tài khoản</span></button>
+    </nav>
+  </div>
+
+  <audio id="audio-engine" preload="auto" playsinline></audio>
+  <div id="mv-player-panel" class="mv-player-panel hidden" aria-label="Trình phát MV không quảng cáo">
+    <div class="mv-panel-head">
+      <span id="mv-panel-title" class="mv-panel-title">Đang xem MV</span>
+      <div class="row-actions">
+        <select id="mv-speed-select" aria-label="Tốc độ phát MV" style="width:auto;padding:0.2rem 0.4rem;font-size:0.78rem;min-height:28px;">
+          <option value="0.5">0.5x</option>
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.5x</option>
+          <option value="1.75">1.75x</option>
+          <option value="2">2x</option>
+        </select>
+        <select id="mv-quality-select" aria-label="Độ phân giải MV" style="width:auto;padding:0.2rem 0.45rem;font-size:0.78rem;min-height:28px;">
+          <option value="max">Tối đa</option>
+        </select>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-mv-fullscreen" title="Toàn màn hình">⛶</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-mv-close" title="Đóng MV (tiếp tục nghe nhạc)">✕</button>
+      </div>
+    </div>
+    <video id="mv-video-engine" class="mv-video-el" muted playsinline preload="auto"></video>
+  </div>
+  <div id="yt-iframe-fallback" class="yt-fallback-box hidden" aria-live="polite">
+    <div class="yt-fallback-head">
+      <span>Chế độ dự phòng YouTube Embed (Không chặn stream)</span>
+      <button type="button" class="btn btn-sm btn-ghost" id="btn-close-iframe">Đóng</button>
+    </div>
+    <div id="yt-iframe-mount"></div>
+  </div>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- NATIVE MODAL DIALOGS -->
+  <dialog id="dlg-create-playlist" closedby="any" aria-labelledby="dlg-create-title">
+    <h1 id="dlg-create-title">Tạo Playlist Mới (Không giới hạn)</h1>
+    <form method="dialog" id="form-create-playlist" class="dialog-form">
+      <div class="form-field">
+        <label for="input-pl-name">Tên Playlist</label>
+        <input id="input-pl-name" name="name" type="text" required autofocus placeholder="Ví dụ: Kho nhạc tổng hợp 10.000 bài">
+      </div>
+      <div class="form-field">
+        <label for="input-pl-desc">Mô tả</label>
+        <input id="input-pl-desc" name="description" type="text" placeholder="Ghi chú tùy chọn">
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" formnovalidate>Hủy</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Tạo Playlist</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-import-url" closedby="any" aria-labelledby="dlg-import-title">
+    <h1 id="dlg-import-title">Nhập Playlist / Bài hát từ Link</h1>
+    <form method="dialog" id="form-import-url" class="dialog-form">
+      <p class="muted">Hỗ trợ YouTube, YouTube Music (kể cả playlist lớn hơn 5000 bài), Spotify, Zing MP3, NhacCuaTui. Mọi bài mới thêm mặc định có 0 lượt nghe.</p>
+      <div class="form-field">
+        <label for="input-import-url">Đường dẫn (URL)</label>
+        <input id="input-import-url" name="url" type="url" required autofocus placeholder="https://www.youtube.com/playlist?list=...">
+      </div>
+      <div class="form-field">
+        <label for="select-import-target">Lưu vào Playlist</label>
+        <select id="select-import-target" name="targetPlaylistId">
+          <option value="">-- Tạo Playlist mới tự động --</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="input-import-name">Tên Playlist mới (nếu tạo mới)</label>
+        <input id="input-import-name" name="playlistName" type="text" placeholder="Để trống để lấy tên gốc">
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" formnovalidate>Hủy</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Bắt đầu nhập</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-merge-playlists" closedby="any" aria-labelledby="dlg-merge-title">
+    <h1 id="dlg-merge-title">Nối nhiều Playlist thành một</h1>
+    <form method="dialog" id="form-merge-playlists" class="dialog-form">
+      <p class="muted">Chọn 2 hoặc nhiều playlist để gộp không giới hạn số lượng bài hát.</p>
+      <div id="merge-source-list" class="checkbox-list scroller"></div>
+      <div class="form-field">
+        <label for="input-merge-name">Tên Playlist sau khi nối</label>
+        <input id="input-merge-name" name="newPlaylistName" type="text" autofocus placeholder="Playlist Tổng Hợp">
+      </div>
+      <label class="checkbox-inline">
+        <input type="checkbox" id="input-merge-dedupe" checked>
+        <span>Loại bỏ bài trùng lặp</span>
+      </label>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" formnovalidate>Hủy</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Nối Playlist</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-add-to-playlist" closedby="any" aria-labelledby="dlg-add-pl-title">
+    <h1 id="dlg-add-pl-title">Thêm bài hát vào Playlist</h1>
+    <form method="dialog" id="form-add-to-playlist" class="dialog-form">
+      <p id="add-to-pl-track-name" class="muted"></p>
+      <div class="form-field">
+        <label for="select-add-to-pl">Chọn Playlist</label>
+        <select id="select-add-to-pl" autofocus></select>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" formnovalidate>Hủy</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Thêm ngay</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-connect-account" closedby="any" aria-labelledby="dlg-account-title">
+    <h1 id="dlg-account-title">Kết nối tài khoản</h1>
+    <div id="acc-oauth-box" class="guide-box hidden" style="margin-bottom:0.85rem">
+      <p><strong>Cách 1 (Khuyên dùng): Đăng nhập Google OAuth vĩnh viễn (không hết hạn)</strong></p>
+      <button type="button" class="btn btn-primary" id="btn-start-yt-oauth">Đăng nhập Google cho YouTube</button>
+      <div id="yt-oauth-code-panel" class="hidden" style="margin-top:0.75rem">
+        <p class="muted">1. Mở trang xác thực Google: <a id="yt-oauth-link" href="https://www.google.com/device" target="_blank" rel="noopener">https://www.google.com/device</a></p>
+        <p>2. Nhập mã thiết bị này: <strong id="yt-oauth-code" style="font-size:1.25rem;letter-spacing:0.08em">---</strong></p>
+        <p id="yt-oauth-wait" class="muted">Đang chờ bạn xác nhận trên trình duyệt...</p>
+      </div>
+    </div>
+    <form method="dialog" id="form-connect-account" class="dialog-form">
+      <input type="hidden" id="input-acc-platform" value="youtube">
+      <div id="acc-yt-guide" class="guide-box">
+        <p><strong>Cách 2: Dán Cookie YouTube (lưu ý Chrome tự xoay vòng cookie sau ~30 phút):</strong></p>
+        <ol>
+          <li>Mở tab ẩn danh (Incognito), đăng nhập <code>music.youtube.com</code> hoặc <code>youtube.com</code>.</li>
+          <li>Mở DevTools (F12) → Network → copy header <code>Cookie</code> (chứa <code>SAPISID</code>), sau đó đóng tab ẩn danh (không bấm Đăng xuất).</li>
+        </ol>
+      </div>
+      <div class="form-field" id="acc-name-wrap">
+        <label for="input-acc-name">Tên hiển thị (tùy chọn)</label>
+        <input id="input-acc-name" type="text" placeholder="Ví dụ: Tài khoản chính">
+      </div>
+      <div class="form-field">
+        <label for="input-acc-secret">Cookie hoặc Access Token</label>
+        <textarea id="input-acc-secret" rows="4" autofocus placeholder="Dán chuỗi Cookie (SAPISID=...) hoặc Token tại đây"></textarea>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" formnovalidate>Hủy</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Xác thực &amp; Lưu</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-settings" closedby="any" aria-labelledby="dlg-settings-title">
+    <h1 id="dlg-settings-title">Cài đặt hệ thống</h1>
+    <form method="dialog" id="form-settings" class="dialog-form">
+      <div class="form-field">
+        <label for="select-theme-mode">Giao diện (Theme)</label>
+        <select id="select-theme-mode">
+          <option value="system">Theo hệ thống (System)</option>
+          <option value="light">Sáng (Light Mode)</option>
+          <option value="dark">Tối (Dark Mode)</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="select-shuffle-mode">Thuật toán Smart Shuffle</label>
+        <select id="select-shuffle-mode">
+          <option value="least_played_tier">Ưu tiên nhóm ít nghe nhất (0 → 1 → 2...) toàn playlist</option>
+          <option value="least_played_weighted">Ngẫu nhiên có trọng số (Ưu tiên ít nghe)</option>
+          <option value="pure_random">Ngẫu nhiên hoàn toàn trên toàn bộ playlist</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="input-yt-threshold">Ngưỡng chốt vạch đỏ 100% trên YouTube: <strong id="lbl-yt-threshold">90%</strong></label>
+        <input id="input-yt-threshold" type="range" min="0.80" max="0.98" step="0.02" value="0.90">
+      </div>
+      <div class="form-field">
+        <label for="input-play-threshold">Số giây nghe tối thiểu để +1 lượt nghe hệ thống</label>
+        <input id="input-play-threshold" type="number" min="1" max="120" value="5">
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" formnovalidate>Đóng</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Lưu cài đặt</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-sleep-timer" closedby="any" aria-labelledby="dlg-sleep-title">
+    <h1 id="dlg-sleep-title">Hẹn giờ tắt nhạc</h1>
+    <div class="dialog-form">
+      <p id="sleep-timer-status" class="muted">Chưa bật hẹn giờ tắt.</p>
+      <div class="row-actions" style="flex-wrap:wrap">
+        <button type="button" class="btn btn-sm btn-secondary" data-sleep-min="5">5 phút</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-sleep-min="15">15 phút</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-sleep-min="30">30 phút</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-sleep-min="45">45 phút</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-sleep-min="60">60 phút</button>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-sleep-end-track">Hết bài hiện tại</button>
+      </div>
+      <div class="form-field">
+        <label for="input-sleep-custom">Tùy chỉnh số phút</label>
+        <div class="row-actions">
+          <input id="input-sleep-custom" type="number" min="1" max="720" placeholder="Ví dụ: 20">
+          <button type="button" class="btn btn-sm btn-primary" id="btn-sleep-custom-set">Đặt</button>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-danger-outline hidden" id="btn-sleep-cancel">Hủy hẹn giờ</button>
+        <button type="button" class="btn btn-secondary" id="btn-sleep-close">Đóng</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-confirm-batch-delete" closedby="any" aria-labelledby="dlg-batch-del-title">
+    <h1 id="dlg-batch-del-title">Xóa các playlist đã chọn?</h1>
+    <form method="dialog" id="form-batch-delete" class="dialog-form">
+      <p id="batch-del-message" class="muted">Các playlist này chỉ bị xóa khỏi MUSEEK+ và không ảnh hưởng playlist gốc trên YouTube.</p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Hủy</button>
+        <button type="submit" value="confirm" class="btn btn-danger-outline" id="btn-confirm-batch-delete">Xóa playlist</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>
