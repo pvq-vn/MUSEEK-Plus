@@ -494,6 +494,10 @@ class MuseekCoreTest {
         // Draft release -> ignored
         val draftJson = JSONObject(releaseJson.toString()).put("draft", true)
         assertNull(AppUpdateService.parseReleaseIfNewer(draftJson, "1.0.0"))
+
+        // Web redirect tag extraction (rate-limit fallback)
+        assertEquals("v1.3.0", AppUpdateService.extractTagFromReleaseUrl("https://github.com/pvq-vn/MUSEEK-Plus/releases/tag/v1.3.0"))
+        assertNull(AppUpdateService.extractTagFromReleaseUrl("https://github.com/pvq-vn/MUSEEK-Plus/releases"))
     }
 
     @Test

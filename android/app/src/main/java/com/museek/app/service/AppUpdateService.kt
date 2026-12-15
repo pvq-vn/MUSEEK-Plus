@@ -34,6 +34,13 @@ class AppUpdateService(
         const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
         const val RELEASES_LIST_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=5"
         const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
+        const val LATEST_RELEASE_WEB_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+
+        fun extractTagFromReleaseUrl(url: String?): String? {
+            if (url.isNullOrBlank()) return null
+            val m = Regex("/releases/tag/([^/?#]+)").find(url)
+            return m?.groupValues?.get(1)?.trim()?.ifBlank { null }
+        }
 
         fun normalizeVersion(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
@@ -134,6 +141,10 @@ class AppUpdateService(
                 }
                 return null
             }
+            if (res.code == 403 || res.code == 429) {
+                // Shared NAT/mobile IP hit GitHub unauthenticated API rate limit -> fallback to web redirect (no API rate limit!)
+                return checkLatestReleaseViaWebFallback(currentVersion)
+            }
             if (res.code != 404) {
                 throw IllegalStateException("GitHub API HTTP ${res.code}")
             }
@@ -146,6 +157,9 @@ class AppUpdateService(
             .header("User-Agent", "MUSEEK-Plus-Android/$currentVersion")
             .build()
         http.newCall(fallbackReq).execute().use { res ->
+            if (res.code == 403 || res.code == 429) {
+                return checkLatestReleaseViaWebFallback(currentVersion)
+            }
             if (!res.isSuccessful) {
                 if (res.code == 404) return null
                 throw IllegalStateException("GitHub API HTTP ${res.code}")
@@ -158,6 +172,47 @@ class AppUpdateService(
             }
             return null
         }
+    }
+
+    /**
+     * Rate-limit-free fallback using GitHub's public /releases/latest web redirect.
+     */
+    private fun checkLatestReleaseViaWebFallback(currentVersion: String): AppUpdateInfo? {
+        val webReq = Request.Builder()
+            .url(LATEST_RELEASE_WEB_URL)
+            .header("User-Agent", "MUSEEK-Plus-Android/$currentVersion")
+            .build()
+        val finalUrl: String
+        val htmlBody: String
+        http.newCall(webReq).execute().use { res ->
+            if (!res.isSuccessful) {
+                if (res.code == 404) return null
+                throw IllegalStateException("GitHub Web HTTP ${res.code}")
+            }
+            finalUrl = res.request.url.toString()
+            htmlBody = res.body?.string().orEmpty()
+        }
+        val tag = extractTagFromReleaseUrl(finalUrl) ?: return null
+        val latestVersion = normalizeVersion(tag)
+        if (!isRemoteVersionNewer(currentVersion, latestVersion)) return null
+
+        val apkMatch = Regex("""/$GITHUB_OWNER/$GITHUB_REPO/releases/download/[^"'\s<>]+\.apk""", RegexOption.IGNORE_CASE).find(htmlBody)
+        val apkUrl = if (apkMatch != null) {
+            "https://github.com${apkMatch.value}"
+        } else {
+            "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/download/$tag/MUSEEK-Plus-$tag-android.apk"
+        }
+        val apkName = apkUrl.substringAfterLast('/')
+        return AppUpdateInfo(
+            latestVersion = latestVersion,
+            currentVersion = normalizeVersion(currentVersion).ifBlank { currentVersion },
+            releaseName = "MUSEEK+ Android $tag",
+            releaseNotes = "Đã có phiên bản mới $tag trên GitHub. Bấm Cập nhật ngay để tải và cài đặt tệp APK mới nhất.",
+            releasePageUrl = finalUrl,
+            apkDownloadUrl = apkUrl,
+            apkFileName = apkName,
+            apkSizeBytes = 0L
+        )
     }
 
     /**

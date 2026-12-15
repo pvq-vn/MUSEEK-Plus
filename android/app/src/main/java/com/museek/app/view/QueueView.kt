@@ -1,7 +1,10 @@
 package com.museek.app.view
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,15 +20,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
 import com.museek.app.controller.MuseekController
 import com.museek.app.model.QueueItem
 import com.museek.app.model.QueueTier
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun QueueView(
     controller: MuseekController,
@@ -74,7 +80,11 @@ fun QueueView(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+    val opaqueCanvas = MaterialTheme.colorScheme.background
+    val userHeaderOpaqueColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f).compositeOver(opaqueCanvas)
+    val systemHeaderOpaqueColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f).compositeOver(opaqueCanvas)
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         if (userQueue.isEmpty() && systemQueue.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
                 Column(
@@ -113,7 +123,8 @@ fun QueueView(
                             "ĐANG PHÁT",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = 8.dp)
                         )
                     }
                     item(key = "active_${activeItem.queueId}") {
@@ -145,86 +156,99 @@ fun QueueView(
                 }
 
                 // =========================================================================
-                // 2. HÀNG ĐỢI NGƯỜI DÙNG (Ưu tiên cao — tự biến mất khi phát hết)
+                // 2. HÀNG ĐỢI NGƯỜI DÙNG (Sticky Header với nền đục — tự đẩy đi khi chạm Hàng đợi hệ thống)
                 // =========================================================================
                 if (userQueue.isNotEmpty()) {
-                    item(key = "user_queue_header") {
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                            shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier.fillMaxWidth()
+                    stickyHeader(key = "user_queue_header") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .zIndex(2f)
+                                .background(opaqueCanvas)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {}
+                                )
+                                .padding(top = 4.dp, bottom = 2.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            Surface(
+                                color = userHeaderOpaqueColor,
+                                shape = MaterialTheme.shapes.medium,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp)
                                 ) {
-                                    Icon(
-                                        Icons.AutoMirrored.Filled.PlaylistPlay,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                    Text(
-                                        "Hàng đợi người dùng",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Button(
-                                        enabled = userQueue.size > 1,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                        onClick = { controller.shuffleUserQueue() }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(15.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Trộn", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.PlaylistPlay,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        Text(
+                                            "Hàng đợi người dùng",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
                                     }
-                                    if (userQueueRepeat) {
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
                                         Button(
+                                            enabled = userQueue.size > 1,
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                            onClick = { controller.toggleUserQueueRepeat() }
+                                            onClick = { controller.shuffleUserQueue() }
                                         ) {
-                                            Icon(Icons.Default.RepeatOn, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(15.dp))
                                             Spacer(Modifier.width(4.dp))
-                                            Text("Đang lặp", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                            Text("Trộn", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
                                         }
-                                    } else {
+                                        if (userQueueRepeat) {
+                                            Button(
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                                onClick = { controller.toggleUserQueueRepeat() }
+                                            ) {
+                                                Icon(Icons.Default.RepeatOn, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Đang lặp", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                                onClick = { controller.toggleUserQueueRepeat() }
+                                            ) {
+                                                Icon(Icons.Default.Repeat, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Lặp lại", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        }
+                                        FilledTonalButton(
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                            onClick = { saveDialogTier = QueueTier.USER }
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Lưu Playlist", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                        }
                                         OutlinedButton(
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                            onClick = { controller.toggleUserQueueRepeat() }
+                                            onClick = { controller.clearUserQueue() }
                                         ) {
-                                            Icon(Icons.Default.Repeat, contentDescription = null, modifier = Modifier.size(15.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Lặp lại", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                            Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("Xóa", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
                                         }
-                                    }
-                                    FilledTonalButton(
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                        onClick = { saveDialogTier = QueueTier.USER }
-                                    ) {
-                                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(15.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Lưu Playlist", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
-                                    }
-                                    OutlinedButton(
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                        onClick = { controller.clearUserQueue() }
-                                    ) {
-                                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(15.dp))
-                                        Spacer(Modifier.width(3.dp))
-                                        Text("Xóa", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                             }
@@ -271,67 +295,80 @@ fun QueueView(
                 }
 
                 // =========================================================================
-                // 3. HÀNG ĐỢI HỆ THỐNG ĐỀ XUẤT
+                // 3. HÀNG ĐỢI HỆ THỐNG ĐỀ XUẤT (Sticky Header với nền đục — ghim cố định khi cuộn trong khu vực)
                 // =========================================================================
                 if (systemQueue.isNotEmpty()) {
-                    item(key = "system_queue_header") {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                            shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier.fillMaxWidth()
+                    stickyHeader(key = "system_queue_header") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .zIndex(2f)
+                                .background(opaqueCanvas)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {}
+                                )
+                                .padding(top = 4.dp, bottom = 2.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            Surface(
+                                color = systemHeaderOpaqueColor,
+                                shape = MaterialTheme.shapes.medium,
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp)
                                 ) {
-                                    Icon(
-                                        Icons.AutoMirrored.Filled.QueueMusic,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Text(
-                                        "Hàng đợi hệ thống đề xuất (${systemQueue.size} bài)",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.QueueMusic,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            "Hàng đợi hệ thống đề xuất (${systemQueue.size} bài)",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
 
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Button(
-                                        enabled = systemQueue.size > 1,
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        onClick = { controller.shuffleSystemQueue() }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Trộn ít nghe", maxLines = 1, softWrap = false)
-                                    }
-                                    FilledTonalButton(
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        onClick = { saveDialogTier = QueueTier.SYSTEM }
-                                    ) {
-                                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Lưu Playlist", maxLines = 1, softWrap = false)
-                                    }
-                                    OutlinedButton(
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        onClick = { controller.clearSystemQueue() }
-                                    ) {
-                                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Xóa hết", maxLines = 1, softWrap = false)
+                                        Button(
+                                            enabled = systemQueue.size > 1,
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            onClick = { controller.shuffleSystemQueue() }
+                                        ) {
+                                            Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Trộn ít nghe", maxLines = 1, softWrap = false)
+                                        }
+                                        FilledTonalButton(
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            onClick = { saveDialogTier = QueueTier.SYSTEM }
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Lưu Playlist", maxLines = 1, softWrap = false)
+                                        }
+                                        OutlinedButton(
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            onClick = { controller.clearSystemQueue() }
+                                        ) {
+                                            Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Xóa hết", maxLines = 1, softWrap = false)
+                                        }
                                     }
                                 }
                             }
