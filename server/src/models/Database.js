@@ -137,6 +137,29 @@ export function createDatabase(dbPath = path.resolve(process.cwd(), 'data', 'mus
     insertSetting.run(k, v);
   }
 
+  // Safely migrate legacy single playlists.source_url rows into playlist_merged_sources
+  // without altering or deleting any existing playlist or track data.
+  const legacyRows = db.prepare(`
+    SELECT id, name, source_type, source_url
+    FROM playlists
+    WHERE source_url IS NOT NULL AND TRIM(source_url) != ''
+  `).all();
+  if (legacyRows.length > 0) {
+    const insSrc = db.prepare(`
+      INSERT OR IGNORE INTO playlist_merged_sources (playlist_id, source_url, source_title, source_type, added_at)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    const now = Date.now();
+    legacyRows.forEach((row, idx) => {
+      const rawUrl = String(row.source_url || '').trim();
+      const listMatch = rawUrl.match(/[?&]list=([A-Za-z0-9_-]+)/);
+      const canonical = listMatch
+        ? `https://www.youtube.com/playlist?list=${listMatch[1].replace(/^VL/, '')}`
+        : rawUrl;
+      insSrc.run(row.id, canonical, String(row.name || ''), String(row.source_type || 'youtube'), now + idx);
+    });
+  }
+
   return db;
 }
 

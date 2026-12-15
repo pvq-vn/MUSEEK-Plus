@@ -1,8 +1,17 @@
 package com.museek.app.service
 
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.PowerManager
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -12,7 +21,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -24,23 +35,55 @@ import androidx.media3.session.MediaSessionService
 import com.museek.app.MainActivity
 import com.museek.app.MuseekApp
 import okhttp3.OkHttpClient
+import java.io.IOException
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
  * Thread-safe registry mapping resolved stream URLs to the exact InnerTube client User-Agent
- * that generated them, so ExoPlayer's OkHttpDataSource always sends matching headers.
+ * that generated them, plus virtual URI helpers for ExoPlayer's lazy ResolvingDataSource.
  */
 object StreamHeaderRegistry {
     const val DEFAULT_STREAM_USER_AGENT =
         "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 
+    const val DEFERRED_SCHEME = "museek"
+    const val DEFERRED_HOST = "resolve"
+    const val QUERY_TRACK_ID = "trackId"
+
     const val EXTRA_MV_MODE = "museek_mv_mode"
     const val EXTRA_VIDEO_URL = "museek_video_url"
     const val EXTRA_VIDEO_MIME = "museek_video_mime"
+    const val EXTRA_QUEUE_ID = "museek_queue_id"
+    const val EXTRA_QUEUE_TIER = "museek_queue_tier"
+
+    const val MEDIA_TIER_USER = 0
+    const val MEDIA_TIER_SYSTEM = 1
+    const val MEDIA_TIER_PRESHUFFLED_SYSTEM = 2
 
     private val urlToUserAgent = ConcurrentHashMap<String, String>()
     private val audioToVideoUrl = ConcurrentHashMap<String, Pair<String, String>>()
+
+    fun buildDeferredAudioUriString(trackId: String): String {
+        val encoded = URLEncoder.encode(trackId, "UTF-8")
+        return "$DEFERRED_SCHEME://$DEFERRED_HOST/audio?$QUERY_TRACK_ID=$encoded"
+    }
+
+    fun parseDeferredTrackId(uriString: String?): String? {
+        if (uriString.isNullOrBlank()) return null
+        if (!uriString.startsWith("$DEFERRED_SCHEME://$DEFERRED_HOST/")) return null
+        val query = uriString.substringAfter('?', "")
+        if (query.isBlank()) return null
+        for (pair in query.split('&')) {
+            val idx = pair.indexOf('=')
+            if (idx > 0 && pair.substring(0, idx) == QUERY_TRACK_ID) {
+                return URLDecoder.decode(pair.substring(idx + 1), "UTF-8").ifBlank { null }
+            }
+        }
+        return null
+    }
 
     fun register(url: String, userAgent: String) {
         if (url.isBlank() || userAgent.isBlank()) return
@@ -78,8 +121,8 @@ object StreamHeaderRegistry {
 }
 
 /**
- * MediaSource.Factory that plays pure audio by default (low bandwidth, background-friendly)
- * and seamlessly merges direct H.264 video + AAC audio via MergingMediaSource when MV mode is enabled.
+ * MediaSource.Factory that plays pure audio via lazy ResolvingDataSource (gapless, low-bandwidth,
+ * screen-off safe) and merges direct video + audio via MergingMediaSource ONLY when MV mode is explicitly active.
  */
 @OptIn(UnstableApi::class)
 private class MuseekMediaSourceFactory(
@@ -102,21 +145,22 @@ private class MuseekMediaSourceFactory(
         val extras = mediaItem.mediaMetadata.extras
         val audioUriStr = mediaItem.localConfiguration?.uri?.toString().orEmpty()
         val extraMvMode = extras?.getBoolean(StreamHeaderRegistry.EXTRA_MV_MODE, false) == true
-        val registryVideo = StreamHeaderRegistry.resolveVideoForAudio(audioUriStr)
-
-        val videoUrl = if (extraMvMode) {
-            extras?.getString(StreamHeaderRegistry.EXTRA_VIDEO_URL)?.ifBlank { null } ?: registryVideo?.first.orEmpty()
-        } else {
-            registryVideo?.first.orEmpty()
-        }
-        val videoMime = extras?.getString(StreamHeaderRegistry.EXTRA_VIDEO_MIME)?.ifBlank { null }
-            ?: registryVideo?.second
-            ?: "video/mp4"
 
         val audioSource = delegate.createMediaSource(mediaItem)
+        if (!extraMvMode) {
+            return audioSource
+        }
+
+        val registryVideo = StreamHeaderRegistry.resolveVideoForAudio(audioUriStr)
+        val videoUrl = extras?.getString(StreamHeaderRegistry.EXTRA_VIDEO_URL)?.ifBlank { null }
+            ?: registryVideo?.first.orEmpty()
         if (videoUrl.isBlank()) {
             return audioSource
         }
+
+        val videoMime = extras?.getString(StreamHeaderRegistry.EXTRA_VIDEO_MIME)?.ifBlank { null }
+            ?: registryVideo?.second
+            ?: "video/mp4"
 
         val videoItem = MediaItem.Builder()
             .setUri(videoUrl)
@@ -128,44 +172,106 @@ private class MuseekMediaSourceFactory(
 }
 
 /**
- * Foreground MediaSessionService using Media3 ExoPlayer.
- * Enables lock-screen controls, notification playback, ad-free MV video merging,
- * and uninterrupted screen-off / background audio on Android 8.0+ (API 26+).
+ * Foreground MediaSessionService using Media3 ExoPlayer with:
+ * - Native multi-item ExoPlayer queue + lazy ResolvingDataSource (gapless pre-buffered auto-next even with screen OFF)
+ * - Continuous PARTIAL_WAKE_LOCK + WifiLock while playback/buffering/retries are active
+ * - Network connectivity & Screen-On auto-recovery if OEM power-save temporarily drops sockets
+ * - Lock-screen controls (Prev / Play-Pause / Next + tap-to-open MainActivity)
  */
 class MuseekPlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private lateinit var player: ExoPlayer
-    private var transitionWakeLock: PowerManager.WakeLock? = null
+    private var playbackWakeLock: PowerManager.WakeLock? = null
+    private var playbackWifiLock: WifiManager.WifiLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var screenOnReceiver: BroadcastReceiver? = null
 
     companion object {
         @Volatile
         var instance: MuseekPlaybackService? = null
     }
 
-    fun acquireTransitionWakeLock(timeoutMs: Long = 25_000L) {
+    fun isScreenInteractive(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isInteractive
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun acquirePlaybackLocks(timeoutMs: Long = 60L * 60L * 1000L) {
         try {
-            val wl = transitionWakeLock ?: run {
+            val wl = playbackWakeLock ?: run {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MuseekPlus::TrackTransition").apply {
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MuseekPlus::PlaybackCpu").apply {
                     setReferenceCounted(false)
-                    transitionWakeLock = this
+                    playbackWakeLock = this
                 }
             }
             wl.acquire(timeoutMs)
         } catch (_: Exception) {
             // Non-fatal
         }
-    }
 
-    fun releaseTransitionWakeLock() {
         try {
-            val wl = transitionWakeLock
-            if (wl != null && wl.isHeld) {
-                wl.release()
+            val wifiLock = playbackWifiLock ?: run {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wm?.createWifiLock(mode, "MuseekPlus::PlaybackWifi")?.apply {
+                    setReferenceCounted(false)
+                    playbackWifiLock = this
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld) {
+                wifiLock.acquire()
             }
         } catch (_: Exception) {
             // Non-fatal
+        }
+    }
+
+    fun releasePlaybackLocks() {
+        try {
+            playbackWakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+            // Non-fatal
+        }
+        try {
+            playbackWifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+            // Non-fatal
+        }
+    }
+
+    fun acquireTransitionWakeLock(timeoutMs: Long = 35_000L) {
+        acquirePlaybackLocks(timeoutMs.coerceAtLeast(60L * 60L * 1000L))
+    }
+
+    fun releaseTransitionWakeLock() {
+        // Keep playback locks held as long as ExoPlayer is actively playing or buffering;
+        // only release when playback has genuinely paused/stopped/ended.
+        if (::player.isInitialized && (!player.playWhenReady || player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE)) {
+            releasePlaybackLocks()
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    fun setPauseAtEndOfMediaItems(enabled: Boolean) {
+        if (::player.isInitialized) {
+            player.pauseAtEndOfMediaItems = enabled
+        }
+    }
+
+    fun setRepeatOne(enabled: Boolean) {
+        if (::player.isInitialized) {
+            player.repeatMode = if (enabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         }
     }
 
@@ -222,6 +328,7 @@ class MuseekPlaybackService : MediaSessionService() {
         val httpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
             .addInterceptor { chain ->
@@ -237,9 +344,43 @@ class MuseekPlaybackService : MediaSessionService() {
             }
             .build()
 
-        val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
+        val okHttpDataSourceFactory = OkHttpDataSource.Factory(httpClient)
             .setUserAgent(StreamHeaderRegistry.DEFAULT_STREAM_USER_AGENT)
-        val mediaSourceFactory = MuseekMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+
+        // Lazy URI resolver: resolves museek://resolve/audio?trackId=... right on ExoPlayer's background loader thread
+        // while the previous track is STILL playing, enabling gapless pre-buffered screen-off transitions!
+        val resolvingDataSourceFactory = ResolvingDataSource.Factory(okHttpDataSourceFactory) { dataSpec ->
+            val rawUri = dataSpec.uri.toString()
+            val deferredTrackId = StreamHeaderRegistry.parseDeferredTrackId(rawUri)
+            if (deferredTrackId != null) {
+                val controller = (application as? MuseekApp)?.controller
+                    ?: throw IOException("Trình điều khiển phát nhạc chưa sẵn sàng.")
+                val resolvedUrl = try {
+                    controller.resolveDeferredAudioUrlBlocking(deferredTrackId)
+                } catch (e: IOException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IOException(e.message ?: "Không thể lấy luồng phát cho bài hát.", e)
+                }
+                dataSpec.buildUpon().setUri(Uri.parse(resolvedUrl)).build()
+            } else {
+                dataSpec
+            }
+        }
+
+        val mediaSourceFactory = MuseekMediaSourceFactory(DefaultMediaSourceFactory(resolvingDataSourceFactory))
+
+        // Generous buffer allows ExoPlayer to pre-buffer the entire current song + next song in RAM
+        // before the screen enters Doze/power-save mode.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 120_000,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 3_000
+            )
+            .setBackBuffer(/* backBufferDurationMs = */ 10_000, /* retainBackBufferFromKeyframe = */ true)
+            .build()
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -248,6 +389,7 @@ class MuseekPlaybackService : MediaSessionService() {
 
         player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -255,25 +397,60 @@ class MuseekPlaybackService : MediaSessionService() {
 
         player.repeatMode = Player.REPEAT_MODE_OFF
 
-        // Authoritative service-level listener ensures screen-off track transitions keep CPU awake
-        // and immediately advance the queue even when Activity UI is suspended/locked.
+        // Authoritative service-level listener handles gapless auto-transitions, Repeat-1,
+        // Sleep-Timer End-of-Track pause, Queue end, and automatic screen-off error recovery.
         player.addListener(object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (player.playWhenReady) {
+                    acquirePlaybackLocks()
+                }
+                val extras = mediaItem?.mediaMetadata?.extras
+                (application as? MuseekApp)?.controller?.onServiceMediaItemTransition(
+                    newTrackId = mediaItem?.mediaId,
+                    reason = reason,
+                    transitionQueueId = extras?.getLong(StreamHeaderRegistry.EXTRA_QUEUE_ID, -1L) ?: -1L,
+                    transitionQueueTier = extras?.getInt(StreamHeaderRegistry.EXTRA_QUEUE_TIER, -1) ?: -1
+                )
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (playWhenReady && player.playbackState != Player.STATE_ENDED && player.playbackState != Player.STATE_IDLE) {
+                    acquirePlaybackLocks()
+                } else if (!playWhenReady) {
+                    if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                        (application as? MuseekApp)?.controller?.onServicePausedAtEndOfTrack()
+                    }
+                    releasePlaybackLocks()
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
-                    Player.STATE_ENDED -> {
-                        acquireTransitionWakeLock(25_000L)
-                        (application as? MuseekApp)?.controller?.onServiceTrackEnded(player.currentMediaItem?.mediaId)
+                    Player.STATE_BUFFERING, Player.STATE_READY -> {
+                        if (player.playWhenReady) acquirePlaybackLocks()
                     }
-                    Player.STATE_READY -> {
-                        releaseTransitionWakeLock()
+                    Player.STATE_ENDED -> {
+                        (application as? MuseekApp)?.controller?.onServiceQueueEnded(player.currentMediaItem?.mediaId)
+                        releasePlaybackLocks()
+                    }
+                    Player.STATE_IDLE -> {
+                        if (!player.playWhenReady) releasePlaybackLocks()
                     }
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                releaseTransitionWakeLock()
+                // Keep WakeLock held while controller schedules auto-recovery retry
+                acquirePlaybackLocks(60_000L)
+                (application as? MuseekApp)?.controller?.onServicePlayerError(
+                    error = error,
+                    failedMediaId = player.currentMediaItem?.mediaId,
+                    resumePositionMs = player.currentPosition.coerceAtLeast(0L)
+                )
             }
         })
+
+        registerRecoveryWatchers()
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             action = Intent.ACTION_MAIN
@@ -294,6 +471,45 @@ class MuseekPlaybackService : MediaSessionService() {
         instance = this
     }
 
+    private fun registerRecoveryWatchers() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        (application as? MuseekApp)?.controller?.onNetworkOrScreenRestored()
+                    }
+                }
+                cm.registerNetworkCallback(req, cb)
+                networkCallback = cb
+            }
+        } catch (_: Exception) {
+            // Non-fatal
+        }
+
+        try {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action == Intent.ACTION_SCREEN_ON) {
+                        (application as? MuseekApp)?.controller?.onNetworkOrScreenRestored()
+                    }
+                }
+            }
+            val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            screenOnReceiver = receiver
+        } catch (_: Exception) {
+            // Non-fatal
+        }
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
         return mediaSession
     }
@@ -306,7 +522,21 @@ class MuseekPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        releaseTransitionWakeLock()
+        try {
+            networkCallback?.let { cb ->
+                (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(cb)
+            }
+        } catch (_: Exception) {
+        }
+        networkCallback = null
+
+        try {
+            screenOnReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Exception) {
+        }
+        screenOnReceiver = null
+
+        releasePlaybackLocks()
         instance = null
         mediaSession?.run {
             player.release()

@@ -1,11 +1,14 @@
 package com.museek.app.view
 
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,16 +23,27 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.museek.app.controller.MuseekController
 import com.museek.app.model.*
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun SearchView(controller: MuseekController) {
@@ -58,8 +72,98 @@ fun SearchView(controller: MuseekController) {
     }
 
     val showingSearchResults = results.isNotEmpty() || (isBusy && query.isNotBlank())
+    val activeTab = chartsOverview?.tabs?.firstOrNull { it.id == activeChartTabId }
+    val activeCountryLabel = chartsOverview?.countryName ?: chartCountryCode
+
+    val searchListState = rememberLazyListState()
+    val artistListState = rememberLazyListState()
+    val chartTrackListState = rememberLazyListState()
+    val activeListState = when {
+        showingSearchResults -> searchListState
+        activeTab?.isArtistChart == true -> artistListState
+        else -> chartTrackListState
+    }
+
+    var collapsibleHeaderHeightPx by remember { mutableIntStateOf(0) }
+    var headerOffsetPx by remember { mutableFloatStateOf(0f) }
+    val collapsedFraction = if (collapsibleHeaderHeightPx > 0) {
+        (-headerOffsetPx / collapsibleHeaderHeightPx.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val headerAnimScope = rememberCoroutineScope()
+    var snapJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(showingSearchResults, activeChartTabId, chartCountryCode) {
+        snapJob?.cancel()
+        headerOffsetPx = 0f
+    }
+
+    val nestedScrollConnection = remember(activeListState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val maxCollapse = collapsibleHeaderHeightPx.toFloat()
+                if (maxCollapse <= 0f) return Offset.Zero
+                val deltaY = available.y
+                if (deltaY == 0f) return Offset.Zero
+
+                if (snapJob?.isActive == true) {
+                    snapJob?.cancel()
+                }
+
+                return if (deltaY < 0f) {
+                    // Swipe UP (scrolling down the list): smoothly collapse secondary header, pinning only Search Bar
+                    val canCollapse = activeListState.canScrollForward ||
+                        activeListState.firstVisibleItemIndex > 0 ||
+                        activeListState.firstVisibleItemScrollOffset > 0 ||
+                        headerOffsetPx < 0f
+                    if (!canCollapse || headerOffsetPx <= -maxCollapse) {
+                        Offset.Zero
+                    } else {
+                        val old = headerOffsetPx
+                        val next = (old + deltaY).coerceIn(-maxCollapse, 0f)
+                        headerOffsetPx = next
+                        Offset(0f, next - old)
+                    }
+                } else {
+                    // Swipe DOWN (scrolling up): smoothly reveal secondary header back into view
+                    if (headerOffsetPx >= 0f) {
+                        Offset.Zero
+                    } else {
+                        val old = headerOffsetPx
+                        val next = (old + deltaY).coerceIn(-maxCollapse, 0f)
+                        headerOffsetPx = next
+                        Offset(0f, next - old)
+                    }
+                }
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val maxCollapse = collapsibleHeaderHeightPx.toFloat()
+                if (maxCollapse > 0f && headerOffsetPx < 0f && headerOffsetPx > -maxCollapse) {
+                    val target = when {
+                        consumed.y < -150f -> -maxCollapse
+                        consumed.y > 150f -> 0f
+                        headerOffsetPx < -maxCollapse * 0.5f -> -maxCollapse
+                        else -> 0f
+                    }
+                    snapJob?.cancel()
+                    val start = headerOffsetPx
+                    snapJob = headerAnimScope.launch {
+                        animate(
+                            initialValue = start,
+                            targetValue = target,
+                            animationSpec = tween(durationMillis = 180)
+                        ) { value, _ ->
+                            headerOffsetPx = value
+                        }
+                    }
+                }
+                return Velocity.Zero
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        // Pinned Search Bar (always visible at top)
         OutlinedTextField(
             value = query,
             onValueChange = {
@@ -101,266 +205,295 @@ fun SearchView(controller: MuseekController) {
             modifier = Modifier.fillMaxWidth()
         )
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
             modifier = Modifier
+                .weight(1f)
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(vertical = 6.dp)
+                .nestedScroll(nestedScrollConnection)
         ) {
-            FilterChip(
-                selected = !localOnly,
-                onClick = { localOnly = false },
-                label = { Text("YouTube / Link", maxLines = 1, softWrap = false) }
-            )
-            FilterChip(
-                selected = localOnly,
-                onClick = { localOnly = true },
-                label = { Text("Thư viện đã lưu", maxLines = 1, softWrap = false) }
-            )
-            if (showingSearchResults) {
-                AssistChip(
-                    onClick = {
-                        query = ""
-                        controller.clearSearchResults()
-                    },
-                    leadingIcon = { Icon(Icons.Default.Leaderboard, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text("Bảng xếp hạng", maxLines = 1, softWrap = false) }
-                )
-            }
-        }
-
-        if (parsedUrl != null) {
-            ElevatedCard(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Default.AddLink, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Link ${parsedUrl.platform.uppercase()} (${parsedUrl.kind})",
-                            style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1
-                        )
-                        Text(
-                            "Bấm để nhập trực tiếp thành Playlist",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
+            // Smoothly Collapsible Secondary Header (exact original UI/layout/style preserved)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clipToBounds()
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+                        val fullH = placeable.height
+                        if (fullH > 0 && fullH != collapsibleHeaderHeightPx) {
+                            collapsibleHeaderHeightPx = fullH
+                        }
+                        val clampedOffset = headerOffsetPx.coerceIn(-fullH.toFloat(), 0f)
+                        val visibleHeight = (fullH + clampedOffset).roundToInt().coerceIn(0, fullH)
+                        layout(placeable.width, visibleHeight) {
+                            placeable.placeRelative(0, clampedOffset.roundToInt())
+                        }
                     }
-                    Button(
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        onClick = { controller.importUrl(query.trim()) }
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(vertical = 6.dp)
                     ) {
-                        Text("Nhập", maxLines = 1, softWrap = false)
-                    }
-                }
-            }
-        }
-
-        if (isBusy) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp))
-        }
-
-        if (showingSearchResults) {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 12.dp)
-            ) {
-                items(results, key = { it.id }) { t ->
-                    TrackRowItem(
-                        track = t,
-                        onPlay = { controller.playNow(t) },
-                        onPlayNext = { controller.playNext(t) },
-                        onAddToEnd = { controller.addToEnd(t) },
-                        onAddToPlaylist = { pendingTrackForPlaylist = t }
-                    )
-                }
-            }
-        } else {
-            // --- YouTube Music Charts (charts.youtube.com) Section ---
-            val activeTab = chartsOverview?.tabs?.firstOrNull { it.id == activeChartTabId }
-            val activeCountryLabel = chartsOverview?.countryName ?: chartCountryCode
-
-            // Charts header + Country selector pill + Refresh
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    Icons.Default.Leaderboard,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "Bảng xếp hạng YouTube",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        "charts.youtube.com",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
-                    )
-                }
-                FilledTonalButton(
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    onClick = { showCountryPicker = true }
-                ) {
-                    Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(activeCountryLabel, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
-                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
-                }
-                IconButton(
-                    onClick = { controller.loadCharts(chartCountryCode, activeChartTabId, forceRefresh = true) },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Làm mới BXH", modifier = Modifier.size(18.dp))
-                }
-            }
-
-            // Horizontal Scrollable Chart Type Tabs (Top 100 Bài hát, Thịnh hành 20, MV trong ngày, Top 100 MV, Top Nghệ sĩ, Thể loại...)
-            val tabs = chartsOverview?.tabs.orEmpty()
-            if (tabs.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(bottom = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    tabs.forEach { tab ->
-                        val selected = tab.id == activeChartTabId
                         FilterChip(
-                            selected = selected,
-                            onClick = { controller.selectChartTab(tab) },
-                            label = {
+                            selected = !localOnly,
+                            onClick = { localOnly = false },
+                            label = { Text("YouTube / Link", maxLines = 1, softWrap = false) }
+                        )
+                        FilterChip(
+                            selected = localOnly,
+                            onClick = { localOnly = true },
+                            label = { Text("Thư viện đã lưu", maxLines = 1, softWrap = false) }
+                        )
+                        if (showingSearchResults) {
+                            AssistChip(
+                                onClick = {
+                                    query = ""
+                                    controller.clearSearchResults()
+                                },
+                                leadingIcon = { Icon(Icons.Default.Leaderboard, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Bảng xếp hạng", maxLines = 1, softWrap = false) }
+                            )
+                        }
+                    }
+
+                    if (!showingSearchResults) {
+                        // Charts header + Country selector pill + Refresh
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Leaderboard,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    tab.shortLabel,
+                                    "Bảng xếp hạng YouTube",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
                                     maxLines = 1,
-                                    softWrap = false,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "charts.youtube.com",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
                                 )
                             }
-                        )
+                            FilledTonalButton(
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                onClick = { showCountryPicker = true }
+                            ) {
+                                Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(activeCountryLabel, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                onClick = { controller.loadCharts(chartCountryCode, activeChartTabId, forceRefresh = true) },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Làm mới BXH", modifier = Modifier.size(18.dp))
+                            }
+                        }
+
+                        // Horizontal Scrollable Chart Type Tabs
+                        val tabs = chartsOverview?.tabs.orEmpty()
+                        if (tabs.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                tabs.forEach { tab ->
+                                    val selected = tab.id == activeChartTabId
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { controller.selectChartTab(tab) },
+                                        label = {
+                                            Text(
+                                                tab.shortLabel,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Quick Actions strip when viewing a playable chart
+                        if (activeTab != null && !activeTab.isArtistChart && chartTracks.isNotEmpty()) {
+                            Surface(
+                                tonalElevation = 2.dp,
+                                shape = MaterialTheme.shapes.medium,
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            chartTitle.ifBlank { activeTab.fullTitle },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            chartSubtitle.ifBlank { "${chartTracks.size} bài hát • $activeCountryLabel" },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    FilledTonalIconButton(
+                                        onClick = { controller.playCurrentChart(smartShuffle = false) },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = "Phát BXH", modifier = Modifier.size(18.dp))
+                                    }
+                                    FilledTonalIconButton(
+                                        onClick = { controller.playCurrentChart(smartShuffle = true) },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(Icons.Default.Shuffle, contentDescription = "Trộn BXH", modifier = Modifier.size(17.dp))
+                                    }
+                                    FilledTonalIconButton(
+                                        onClick = { controller.saveCurrentChartAsPlaylist() },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = "Lưu BXH thành Playlist", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // Quick Actions strip when viewing a playable chart (Play All / Shuffle / Save as Playlist)
-            if (activeTab != null && !activeTab.isArtistChart && chartTracks.isNotEmpty()) {
-                Surface(
-                    tonalElevation = 2.dp,
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                ) {
+            if (parsedUrl != null) {
+                ElevatedCard(modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Icon(Icons.Default.AddLink, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                chartTitle.ifBlank { activeTab.fullTitle },
+                                "Link ${parsedUrl.platform.uppercase()} (${parsedUrl.kind})",
                                 style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                maxLines = 1
                             )
                             Text(
-                                chartSubtitle.ifBlank { "${chartTracks.size} bài hát • $activeCountryLabel" },
-                                style = MaterialTheme.typography.labelSmall,
+                                "Bấm để nhập trực tiếp thành Playlist",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                maxLines = 1
                             )
                         }
-                        FilledTonalIconButton(
-                            onClick = { controller.playCurrentChart(smartShuffle = false) },
-                            modifier = Modifier.size(34.dp)
+                        Button(
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            onClick = { controller.importUrl(query.trim()) }
                         ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = "Phát BXH", modifier = Modifier.size(18.dp))
-                        }
-                        FilledTonalIconButton(
-                            onClick = { controller.playCurrentChart(smartShuffle = true) },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(Icons.Default.Shuffle, contentDescription = "Trộn BXH", modifier = Modifier.size(17.dp))
-                        }
-                        FilledTonalIconButton(
-                            onClick = { controller.saveCurrentChartAsPlaylist() },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = "Lưu BXH thành Playlist", modifier = Modifier.size(18.dp))
+                            Text("Nhập", maxLines = 1, softWrap = false)
                         }
                     }
                 }
             }
 
-            if (isLoadingCharts) {
+            if (isBusy) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp))
             }
 
-            if (chartsError != null && chartTracks.isEmpty() && chartsOverview?.topArtists.isNullOrEmpty()) {
-                Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            "Không thể tải bảng xếp hạng: $chartsError",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                        FilledTonalButton(onClick = { controller.loadCharts(chartCountryCode, activeChartTabId, forceRefresh = true) }) {
-                            Text("Thử lại")
-                        }
-                    }
-                }
-            } else if (activeTab?.isArtistChart == true) {
-                val artists = chartsOverview?.topArtists.orEmpty()
+            if (showingSearchResults) {
                 LazyColumn(
+                    state = searchListState,
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(bottom = 14.dp)
+                    contentPadding = PaddingValues(top = (collapsedFraction * 6f).dp, bottom = 12.dp)
                 ) {
-                    items(artists, key = { "${it.rank}_${it.name}" }) { artist ->
-                        ChartArtistRow(
-                            artist = artist,
-                            onClick = {
-                                query = artist.name
-                                localOnly = false
-                                controller.search(artist.name, localOnly = false)
-                            }
+                    items(results, key = { it.id }) { t ->
+                        TrackRowItem(
+                            track = t,
+                            onPlay = { controller.playNow(t) },
+                            onPlayNext = { controller.playNext(t) },
+                            onAddToEnd = { controller.addToEnd(t) },
+                            onAddToPlaylist = { pendingTrackForPlaylist = t }
                         )
                     }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(bottom = 14.dp)
-                ) {
-                    items(chartTracks, key = { "${it.rank}_${it.track.id}" }) { entry ->
-                        ChartRankedTrackRow(
-                            entry = entry,
-                            onPlay = { controller.playNow(entry.track) },
-                            onPlayNext = { controller.playNext(entry.track) },
-                            onAddToEnd = { controller.addToEnd(entry.track) },
-                            onAddToPlaylist = { pendingTrackForPlaylist = entry.track }
-                        )
+                if (isLoadingCharts) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp))
+                }
+
+                if (chartsError != null && chartTracks.isEmpty() && chartsOverview?.topArtists.isNullOrEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "Không thể tải bảng xếp hạng: $chartsError",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            FilledTonalButton(onClick = { controller.loadCharts(chartCountryCode, activeChartTabId, forceRefresh = true) }) {
+                                Text("Thử lại")
+                            }
+                        }
+                    }
+                } else if (activeTab?.isArtistChart == true) {
+                    val artists = chartsOverview?.topArtists.orEmpty()
+                    LazyColumn(
+                        state = artistListState,
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        contentPadding = PaddingValues(top = (collapsedFraction * 6f).dp, bottom = 14.dp)
+                    ) {
+                        items(artists, key = { "${it.rank}_${it.name}" }) { artist ->
+                            ChartArtistRow(
+                                artist = artist,
+                                onClick = {
+                                    query = artist.name
+                                    localOnly = false
+                                    controller.search(artist.name, localOnly = false)
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state = chartTrackListState,
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        contentPadding = PaddingValues(top = (collapsedFraction * 6f).dp, bottom = 14.dp)
+                    ) {
+                        items(chartTracks, key = { "${it.rank}_${it.track.id}" }) { entry ->
+                            ChartRankedTrackRow(
+                                entry = entry,
+                                onPlay = { controller.playNow(entry.track) },
+                                onPlayNext = { controller.playNext(entry.track) },
+                                onAddToEnd = { controller.addToEnd(entry.track) },
+                                onAddToPlaylist = { pendingTrackForPlaylist = entry.track }
+                            )
+                        }
                     }
                 }
             }
@@ -380,29 +513,11 @@ fun SearchView(controller: MuseekController) {
     }
 
     pendingTrackForPlaylist?.let { track ->
-        AlertDialog(
-            onDismissRequest = { pendingTrackForPlaylist = null },
-            title = { Text("Lưu vào Playlist") },
-            text = {
-                if (playlists.isEmpty()) {
-                    Text("Hãy tạo ít nhất 1 playlist trong tab Thư viện trước.")
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(track.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        playlists.forEach { pl ->
-                            ListItem(
-                                headlineContent = { Text(pl.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                supportingContent = { Text("${pl.trackCount} bài") },
-                                modifier = Modifier.clickable {
-                                    controller.addTrackToSavedPlaylist(pl.id, track)
-                                    pendingTrackForPlaylist = null
-                                }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { pendingTrackForPlaylist = null }) { Text("Đóng") } }
+        SaveToPlaylistDialog(
+            controller = controller,
+            track = track,
+            playlists = playlists,
+            onDismiss = { pendingTrackForPlaylist = null }
         )
     }
 }

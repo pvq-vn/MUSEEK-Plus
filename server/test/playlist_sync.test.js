@@ -6,8 +6,14 @@ import {
   normalizePlaylistOrVideoItem,
   extractUserPlaylistsFromBrowseJson,
   parseViewCountText,
+  findContinuationToken,
   YouTubeAuthExpiredError
 } from '../src/services/YouTubeService.js';
+import { canonicalizeSourceUrl } from '../src/models/PlaylistModel.js';
+import { createDatabase } from '../src/models/Database.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PlaybackTrackerService } from '../src/services/PlaybackTrackerService.js';
 
 test('normalizePlaylistOrVideoItem extracts LockupView and raw lockupViewModel items with Vietnamese view counts', () => {
@@ -425,6 +431,203 @@ test('Merged playlist syncs ALL merged source URLs even after source playlists a
     const reAdded = playlistModel.addTracksToPlaylist(pl1.id, ['yt:s2']);
     assert.equal(reAdded, 1);
     assert.equal(playlistModel.getTracks(pl1.id, { limit: 100 }).items.some((t) => t.id === 'yt:s2'), true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+  }
+});
+
+test('findContinuationToken ignores sortFilterSubMenuRenderer & contents[1] recommendations, follows real playlist pagination', () => {
+  const initialPage = {
+    contents: {
+      twoColumnBrowseResultsRenderer: {
+        tabs: [{
+          tabRenderer: {
+            content: {
+              sectionListRenderer: {
+                contents: [
+                  {
+                    itemSectionRenderer: {
+                      header: {
+                        sortFilterSubMenuRenderer: {
+                          subMenuItems: [{
+                            title: 'Date added (newest)',
+                            serviceEndpoint: { continuationCommand: { token: 'BAD_SORT_TOKEN' } }
+                          }]
+                        }
+                      },
+                      contents: [
+                        { lockupViewModel: { contentId: 'vid001' } },
+                        {
+                          continuationItemViewModel: {
+                            continuationCommand: {
+                              innertubeCommand: {
+                                continuationCommand: { token: 'REAL_PAGE_2_TOKEN' }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    continuationItemViewModel: {
+                      continuationCommand: {
+                        innertubeCommand: {
+                          continuationCommand: { token: 'BAD_RECOMMENDED_SHELF_TOKEN' }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }]
+      }
+    }
+  };
+
+  assert.equal(findContinuationToken(initialPage, new Set()), 'REAL_PAGE_2_TOKEN');
+  // Once REAL_PAGE_2_TOKEN is seen, must NOT jump to BAD_SORT_TOKEN or BAD_RECOMMENDED_SHELF_TOKEN
+  assert.equal(findContinuationToken(initialPage, new Set(['REAL_PAGE_2_TOKEN'])), null);
+
+  const page2Response = {
+    onResponseReceivedActions: [{
+      appendContinuationItemsAction: {
+        continuationItems: [
+          { lockupViewModel: { contentId: 'vid101' } },
+          {
+            continuationItemRenderer: {
+              continuationEndpoint: {
+                continuationCommand: { token: 'REAL_PAGE_3_TOKEN' }
+              }
+            }
+          }
+        ]
+      }
+    }]
+  };
+  assert.equal(findContinuationToken(page2Response, new Set(['REAL_PAGE_2_TOKEN'])), 'REAL_PAGE_3_TOKEN');
+  assert.equal(findContinuationToken(page2Response, new Set(['REAL_PAGE_2_TOKEN', 'REAL_PAGE_3_TOKEN'])), null);
+});
+
+test('Sort by added_at DESC puts newly synced tracks first, track membership endpoint prevents duplicates, startup auto-sync & legacy migration work safely', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'museek-migration-'));
+  const tmpDbPath = path.join(tmpDir, 'legacy.sqlite');
+
+  // 1. Verify safe legacy migration: existing playlists with source_url (without playlist_merged_sources rows) migrate with zero data loss
+  const legacyDb = createDatabase(tmpDbPath);
+  const now = Date.now();
+  legacyDb.prepare(`
+    INSERT INTO playlists (id, name, description, source_type, source_url, created_at, updated_at)
+    VALUES ('pl_legacy_a', 'Legacy A', '', 'youtube', 'https://music.youtube.com/playlist?list=VLPL_LEGACY_A&si=abc123', ?, ?)
+  `).run(now - 5000, now - 5000);
+  legacyDb.prepare('DELETE FROM playlist_merged_sources').run();
+  legacyDb.close();
+
+  const migratedDb = createDatabase(tmpDbPath);
+  const migratedRows = migratedDb.prepare('SELECT source_url FROM playlist_merged_sources WHERE playlist_id = ?').all('pl_legacy_a');
+  assert.equal(migratedRows.length, 1);
+  assert.equal(migratedRows[0].source_url, 'https://www.youtube.com/playlist?list=PL_LEGACY_A');
+  assert.equal(canonicalizeSourceUrl('https://music.youtube.com/playlist?list=VLPL_LEGACY_A&si=xyz'), 'https://www.youtube.com/playlist?list=PL_LEGACY_A');
+  migratedDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  // 2. End-to-end API test: added_at DESC sort, /api/tracks/:id/playlists membership, /api/playlists/sync-all background auto-sync, sync export/import
+  const remoteMap = {
+    PL_A: [
+      { id: 'yt:old_a1', source: 'youtube', source_id: 'old_a1', youtube_video_id: 'old_a1', title: 'Old A1', artist: 'A', duration_sec: 180 }
+    ],
+    PL_B: [
+      { id: 'yt:old_b1', source: 'youtube', source_id: 'old_b1', youtube_video_id: 'old_b1', title: 'Old B1', artist: 'B', duration_sec: 185 }
+    ]
+  };
+  const mockYt = {
+    async getFullPlaylist(listId) {
+      return { playlistId: listId, title: listId, description: '', cover_url: null, tracks: remoteMap[listId] || [] };
+    },
+    async listUserPlaylists() { return []; }
+  };
+
+  const { app, db, controllers } = createMuseekApp({ dbPath: ':memory:', youTubeService: mockYt });
+  const playlistModel = controllers.playlistController.playlists;
+  const trackModel = controllers.playlistController.tracks;
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const plA = playlistModel.create({ name: 'Playlist A', source_type: 'youtube', source_url: 'https://www.youtube.com/playlist?list=PL_A' });
+    const plB = playlistModel.create({ name: 'Playlist B', source_type: 'youtube', source_url: 'https://www.youtube.com/playlist?list=PL_B' });
+    const plOther = playlistModel.create({ name: 'Other Playlist' });
+
+    playlistModel.addTracksToPlaylist(plA.id, trackModel.bulkUpsertTracks(remoteMap.PL_A));
+    playlistModel.addTracksToPlaylist(plB.id, trackModel.bulkUpsertTracks(remoteMap.PL_B));
+
+    // Merge B into A, then delete B
+    playlistModel.mergePlaylists({ sourcePlaylistIds: [plB.id], targetPlaylistId: plA.id, deduplicate: true });
+    playlistModel.delete(plB.id);
+
+    // Check membership API BEFORE adding to plOther
+    const mem1 = await fetch(`${baseUrl}/api/tracks/${encodeURIComponent('yt:old_b1')}/playlists`).then((r) => r.json());
+    assert.deepEqual(mem1.playlistIds, [plA.id]);
+
+    // Adding the same track again to plA returns added=0 (no duplicate)
+    const dupAdd = await fetch(`${baseUrl}/api/playlists/${plA.id}/tracks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId: 'yt:old_b1' })
+    }).then((r) => r.json());
+    assert.equal(dupAdd.added, 0);
+    assert.equal(dupAdd.playlist.track_count, 2);
+
+    // Add to plOther -> membership now returns both plA and plOther
+    await fetch(`${baseUrl}/api/playlists/${plOther.id}/tracks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId: 'yt:old_b1' })
+    });
+    const mem2 = await fetch(`${baseUrl}/api/tracks/${encodeURIComponent('yt:old_b1')}/playlists`).then((r) => r.json());
+    assert.equal(mem2.playlistIds.includes(plA.id), true);
+    assert.equal(mem2.playlistIds.includes(plOther.id), true);
+
+    // Push brand new track to PL_B on YouTube and trigger non-blocking startup auto-sync
+    remoteMap.PL_B.push({
+      id: 'yt:brand_new_b2',
+      source: 'youtube',
+      source_id: 'brand_new_b2',
+      youtube_video_id: 'brand_new_b2',
+      title: 'Brand New From B',
+      artist: 'B',
+      duration_sec: 205
+    });
+
+    const autoRes = await fetch(`${baseUrl}/api/playlists/sync-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: true })
+    }).then((r) => r.json());
+    assert.equal(autoRes.started, true);
+
+    // Poll until background auto-sync finishes
+    for (let i = 0; i < 30; i++) {
+      const st = await fetch(`${baseUrl}/api/accounts/sync-status`).then((r) => r.json());
+      if (!st.status.autoSync.running) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // Verify added_at DESC sort places 'yt:brand_new_b2' FIRST (index 0)!
+    const sorted = await fetch(`${baseUrl}/api/playlists/${plA.id}/tracks?sortBy=added_at&sortDir=desc`).then((r) => r.json());
+    assert.equal(sorted.items.length, 3);
+    assert.equal(sorted.items[0].id, 'yt:brand_new_b2');
+    assert.ok(sorted.items[0].playlist_added_at > sorted.items[1].playlist_added_at);
+
+    // Verify sync export includes playlistMergedSources
+    const exported = await fetch(`${baseUrl}/api/sync/export`).then((r) => r.json());
+    assert.ok(Array.isArray(exported.playlistMergedSources));
+    assert.equal(exported.playlistMergedSources.filter((s) => s.playlist_id === plA.id).length, 2);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     db.close();

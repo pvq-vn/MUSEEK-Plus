@@ -75,6 +75,7 @@ class YouTubeInnerTubeClient(
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -488,6 +489,7 @@ class YouTubeInnerTubeClient(
         val seenTokens = HashSet<String>()
 
         var guardPages = 0
+        var emptyStreak = 0
         while (guardPages < 500) {
             guardPages++
             val batch = mutableListOf<Track>()
@@ -500,16 +502,19 @@ class YouTubeInnerTubeClient(
                 }
             }
             if (newTracks.isNotEmpty()) {
+                emptyStreak = 0
                 onPage?.invoke(newTracks, title, tracks.firstOrNull()?.thumbnailUrl)
+            } else {
+                emptyStreak++
             }
-            val token = findContinuationToken(currentJson, seenTokens) ?: break
+            val token = findPlaylistContinuationToken(currentJson, seenTokens) ?: break
             seenTokens.add(token)
             val contPayload = JSONObject().apply {
                 put("context", buildContext())
                 put("continuation", token)
             }
             currentJson = postInnerTube("browse", contPayload, cookie = activeCookie)
-            if (newTracks.isEmpty() && seenTokens.size > 2) break
+            if (emptyStreak >= 3) break
         }
 
         return ImportedPlaylistResult(
@@ -1139,24 +1144,139 @@ class YouTubeInnerTubeClient(
         }
     }
 
+    /**
+     * Scoped continuation token extractor for YouTube playlists.
+     * ONLY extracts pagination tokens from the actual playlist track list (playlistVideoListRenderer,
+     * itemSectionRenderer[0], musicPlaylistShelfRenderer, or appendContinuationItemsAction),
+     * avoiding sort-filter menu tokens (sortFilterSubMenuRenderer) and recommended video shelves
+     * (sectionListRenderer.contents[1]) that previously truncated >100-track synced playlists!
+     */
+    internal fun findPlaylistContinuationToken(root: JSONObject, seenTokens: Set<String>): String? {
+        fun extractItemToken(item: JSONObject?): String? {
+            if (item == null) return null
+            val ciTok = item.optJSONObject("continuationItemRenderer")
+                ?.optJSONObject("continuationEndpoint")
+                ?.optJSONObject("continuationCommand")
+                ?.optString("token", "")
+            if (!ciTok.isNullOrBlank() && !seenTokens.contains(ciTok)) return ciTok
+
+            val vmCmd = item.optJSONObject("continuationItemViewModel")?.optJSONObject("continuationCommand")
+            val vmTok = vmCmd?.optJSONObject("innertubeCommand")
+                ?.optJSONObject("continuationCommand")
+                ?.optString("token", "")
+                ?.ifBlank { null }
+                ?: vmCmd?.optString("token", "")?.ifBlank { null }
+            if (!vmTok.isNullOrBlank() && !seenTokens.contains(vmTok)) return vmTok
+
+            val nextTok = item.optJSONObject("nextContinuationData")?.optString("continuation", "")
+            if (!nextTok.isNullOrBlank() && !seenTokens.contains(nextTok)) return nextTok
+            return null
+        }
+
+        fun scanItemArray(arr: JSONArray?): String? {
+            if (arr == null) return null
+            // Check from the end first because pagination continuation item sits at the tail of playlist items
+            for (i in arr.length() - 1 downTo 0) {
+                extractItemToken(arr.optJSONObject(i))?.let { return it }
+            }
+            return null
+        }
+
+        // 1. Continuation page responses: onResponseReceivedActions[].appendContinuationItemsAction.continuationItems
+        val actions = root.optJSONArray("onResponseReceivedActions")
+        if (actions != null) {
+            for (i in 0 until actions.length()) {
+                val items = actions.optJSONObject(i)
+                    ?.optJSONObject("appendContinuationItemsAction")
+                    ?.optJSONArray("continuationItems")
+                scanItemArray(items)?.let { return it }
+            }
+            // If this is a continuation response and appendContinuationItemsAction had no next token, playlist has ended!
+            return null
+        }
+
+        // 2. Continuation page for YouTube Music playlists: continuationContents.musicPlaylistShelfContinuation
+        root.optJSONObject("continuationContents")?.let { cc ->
+            cc.optJSONObject("playlistVideoListContinuation")?.let { plc ->
+                scanItemArray(plc.optJSONArray("continuations"))?.let { return it }
+                scanItemArray(plc.optJSONArray("contents"))?.let { return it }
+            }
+            cc.optJSONObject("musicPlaylistShelfContinuation")?.let { msc ->
+                scanItemArray(msc.optJSONArray("continuations"))?.let { return it }
+                scanItemArray(msc.optJSONArray("contents"))?.let { return it }
+            }
+            return null
+        }
+
+        // 3. Initial browse page: ONLY inspect the primary playlist section (sectionListRenderer.contents[0]),
+        // skipping sortFilterSubMenuRenderer AND skipping sectionListRenderer.contents[1] (recommended videos)!
+        val twoCol = root.optJSONObject("contents")?.optJSONObject("twoColumnBrowseResultsRenderer")
+        val primarySectionList = twoCol?.optJSONArray("tabs")
+            ?.optJSONObject(0)
+            ?.optJSONObject("tabRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("sectionListRenderer")
+            ?.optJSONArray("contents")
+        if (primarySectionList != null && primarySectionList.length() > 0) {
+            val firstSec = primarySectionList.optJSONObject(0)?.optJSONObject("itemSectionRenderer")
+            val itemSecContents = firstSec?.optJSONArray("contents")
+            if (itemSecContents != null) {
+                // Modern 2026 lockupViewModel layout: continuationItemViewModel sits directly inside itemSectionRenderer.contents
+                scanItemArray(itemSecContents)?.let { return it }
+                // Classic layout: playlistVideoListRenderer sits inside itemSectionRenderer.contents[0]
+                for (i in 0 until itemSecContents.length()) {
+                    val pvl = itemSecContents.optJSONObject(i)?.optJSONObject("playlistVideoListRenderer") ?: continue
+                    scanItemArray(pvl.optJSONArray("contents"))?.let { return it }
+                    scanItemArray(pvl.optJSONArray("continuations"))?.let { return it }
+                }
+            }
+            // Primary section had no continuation -> playlist fits in page 1 (do NOT follow contents[1] recommended shelf!)
+            return null
+        }
+
+        // 4. YouTube Music secondaryContents playlist shelf
+        val ytmShelf = twoCol?.optJSONObject("secondaryContents")
+            ?.optJSONObject("sectionListRenderer")
+            ?.optJSONArray("contents")
+            ?.optJSONObject(0)
+            ?.optJSONObject("musicPlaylistShelfRenderer")
+        if (ytmShelf != null) {
+            scanItemArray(ytmShelf.optJSONArray("contents"))?.let { return it }
+            scanItemArray(ytmShelf.optJSONArray("continuations"))?.let { return it }
+            return null
+        }
+
+        return findContinuationToken(root, seenTokens)
+    }
+
     private fun findContinuationToken(node: Any?, seenTokens: Set<String>): String? {
         when (node) {
             is JSONObject -> {
+                // Never pick tokens inside sort/filter dropdown menus
+                if (node.has("sortFilterSubMenuRenderer")) return null
+
                 val ciTok = node.optJSONObject("continuationItemRenderer")
                     ?.optJSONObject("continuationEndpoint")
                     ?.optJSONObject("continuationCommand")
                     ?.optString("token", "")
                 if (!ciTok.isNullOrBlank() && !seenTokens.contains(ciTok)) return ciTok
 
-                val cmdTok = node.optJSONObject("continuationCommand")?.optString("token", "")
-                if (!cmdTok.isNullOrBlank() && !seenTokens.contains(cmdTok)) return cmdTok
+                val vmCmd = node.optJSONObject("continuationItemViewModel")?.optJSONObject("continuationCommand")
+                val vmTok = vmCmd?.optJSONObject("innertubeCommand")
+                    ?.optJSONObject("continuationCommand")
+                    ?.optString("token", "")
+                    ?.ifBlank { null }
+                    ?: vmCmd?.optString("token", "")?.ifBlank { null }
+                if (!vmTok.isNullOrBlank() && !seenTokens.contains(vmTok)) return vmTok
 
                 val nextTok = node.optJSONObject("nextContinuationData")?.optString("continuation", "")
                 if (!nextTok.isNullOrBlank() && !seenTokens.contains(nextTok)) return nextTok
 
                 val keys = node.keys()
                 while (keys.hasNext()) {
-                    val found = findContinuationToken(node.opt(keys.next()), seenTokens)
+                    val k = keys.next()
+                    if (k == "sortFilterSubMenuRenderer" || k == "header") continue
+                    val found = findContinuationToken(node.opt(k), seenTokens)
                     if (found != null) return found
                 }
             }

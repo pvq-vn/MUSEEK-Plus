@@ -25,9 +25,12 @@ export function createApiRouter(controllers) {
   router.post('/playlists/import', playlistController.importUrl);
   router.post('/playlists/merge', playlistController.merge);
   router.post('/playlists/batch-delete', playlistController.batchRemove);
+  router.post('/playlists/sync-all', playlistController.syncAllPlaylists);
   router.get('/playlists/:id', playlistController.getOne);
   router.patch('/playlists/:id', playlistController.update);
   router.delete('/playlists/:id', playlistController.remove);
+  router.get('/playlists/:id/sources', playlistController.getSources);
+  router.post('/playlists/:id/sources', playlistController.addSource);
   router.get('/playlists/:id/tracks', playlistController.getTracks);
   router.post('/playlists/:id/tracks', playlistController.addTracks);
   router.delete('/playlists/:id/tracks/:trackId', playlistController.removeTrack);
@@ -64,6 +67,7 @@ export function createApiRouter(controllers) {
   router.get('/stream/:videoId/qualities', streamController.getVideoQualities);
   router.get('/stream/:videoId', streamController.streamAudio);
   router.get('/tracks/:trackId/resolve', streamController.resolveTrack);
+  router.get('/tracks/:trackId/playlists', playlistController.getTrackMembership);
 
   // Platform accounts & auto-import playlists
   router.get('/accounts', accountController.list);

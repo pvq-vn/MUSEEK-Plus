@@ -11,6 +11,16 @@ export class AccountPlaylistSyncService {
 
     this._status = this._idleStatus();
     this._activePromise = null;
+    this._autoSyncRunning = false;
+    this._lastAutoSyncAt = 0;
+    this._autoSyncState = {
+      running: false,
+      totalPlaylists: 0,
+      completedPlaylists: 0,
+      totalAdded: 0,
+      startedAt: 0,
+      finishedAt: 0
+    };
   }
 
   _idleStatus() {
@@ -33,7 +43,10 @@ export class AccountPlaylistSyncService {
   }
 
   getStatus() {
-    return { ...this._status };
+    return {
+      ...this._status,
+      autoSync: { ...this._autoSyncState }
+    };
   }
 
   _getYouTubeAuth() {
@@ -76,6 +89,12 @@ export class AccountPlaylistSyncService {
           source_type: imported.sourceType || sourceType,
           source_url: imported.sourceUrl || sourceUrl
         });
+      } else if (targetPlaylistId && sourceUrl) {
+        this.playlists.recordMergedSources(playlist.id, [{
+          source_url: imported.sourceUrl || sourceUrl,
+          source_title: imported.playlistTitle || playlistName || '',
+          source_type: imported.sourceType || sourceType
+        }]);
       }
       const addedCount = this.playlists.addTracksToPlaylist(playlist.id, trackIds, { respectExclusions });
       return {
@@ -113,6 +132,12 @@ export class AccountPlaylistSyncService {
           source_type: sourceType,
           source_url: sourceUrl
         });
+      } else if (targetPlaylistId && sourceUrl) {
+        this.playlists.recordMergedSources(resolvedPlaylist.id, [{
+          source_url: sourceUrl,
+          source_title: title || playlistName || '',
+          source_type: sourceType
+        }]);
       }
       const added = this.playlists.addTracksToPlaylist(resolvedPlaylist.id, batchIds, { respectExclusions });
       totalImported += batchIds.length;
@@ -345,6 +370,57 @@ export class AccountPlaylistSyncService {
     }
 
     return runAllSources();
+  }
+
+  /**
+   * Non-blocking background auto-sync for ALL playlists that have any linked source(s)
+   * (including merged playlists whose sources A, B, C remain tracked in playlist_merged_sources).
+   */
+  syncAllSourcePlaylistsInBackground({ force = false, minIntervalMs = 5 * 60 * 1000 } = {}) {
+    const now = Date.now();
+    if (!force && this._lastAutoSyncAt && (now - this._lastAutoSyncAt) < minIntervalMs) {
+      return { started: false, skipped: true, reason: 'recently_synced' };
+    }
+    if (this._autoSyncRunning || this._status.state === 'running') {
+      return { started: false, skipped: true, reason: 'already_running' };
+    }
+
+    const targets = this.playlists.listPlaylistsWithSourceUrl();
+    if (targets.length === 0) {
+      return { started: false, skipped: true, reason: 'no_source_playlists' };
+    }
+
+    this._autoSyncRunning = true;
+    this._lastAutoSyncAt = now;
+    this._autoSyncState = {
+      running: true,
+      totalPlaylists: targets.length,
+      completedPlaylists: 0,
+      totalAdded: 0,
+      startedAt: now,
+      finishedAt: 0
+    };
+
+    (async () => {
+      try {
+        for (const pl of targets) {
+          try {
+            const res = await this.syncSinglePlaylist(pl.id, { progressive: false });
+            this._autoSyncState.totalAdded += Number(res?.addedCount || 0);
+          } catch {
+            // Isolate individual playlist errors
+          } finally {
+            this._autoSyncState.completedPlaylists += 1;
+          }
+        }
+      } finally {
+        this._autoSyncRunning = false;
+        this._autoSyncState.running = false;
+        this._autoSyncState.finishedAt = Date.now();
+      }
+    })();
+
+    return { started: true, playlistCount: targets.length, autoSync: { ...this._autoSyncState } };
   }
 
   startSyncInBackground(platform) {

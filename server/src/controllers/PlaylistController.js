@@ -182,6 +182,45 @@ export class PlaylistController {
     }
   };
 
+  syncAllPlaylists = (req, res) => {
+    if (!this.syncService) {
+      return res.status(501).json({ error: 'Dịch vụ đồng bộ chưa sẵn sàng.' });
+    }
+    const force = Boolean(req.body?.force);
+    const result = this.syncService.syncAllSourcePlaylistsInBackground({ force });
+    res.json(result);
+  };
+
+  getSources = (req, res) => {
+    const playlist = this.playlists.getById(req.params.id);
+    if (!playlist) return res.status(404).json({ error: 'Không tìm thấy playlist.' });
+    const sources = this.playlists.getAllSyncSources(playlist.id);
+    res.json({ playlistId: playlist.id, sources });
+  };
+
+  addSource = (req, res) => {
+    const playlist = this.playlists.getById(req.params.id);
+    if (!playlist) return res.status(404).json({ error: 'Không tìm thấy playlist.' });
+    const url = String(req.body?.sourceUrl || req.body?.url || '').trim();
+    if (!url) return res.status(400).json({ error: 'Thiếu đường dẫn nguồn playlist.' });
+    this.playlists.recordMergedSources(playlist.id, [{
+      source_url: url,
+      source_title: String(req.body?.sourceTitle || req.body?.title || ''),
+      source_type: String(req.body?.sourceType || 'youtube')
+    }]);
+    res.status(201).json({
+      playlist: this.playlists.getById(playlist.id),
+      sources: this.playlists.getAllSyncSources(playlist.id)
+    });
+  };
+
+  getTrackMembership = (req, res) => {
+    const trackId = String(req.params.trackId || '').trim();
+    if (!trackId) return res.json({ playlistIds: [] });
+    const playlistIds = this.playlists.getPlaylistIdsContainingTrack(trackId);
+    res.json({ trackId, playlistIds });
+  };
+
   enrichMetadata = async (req, res, next) => {
     try {
       const playlist = this.playlists.getById(req.params.id);

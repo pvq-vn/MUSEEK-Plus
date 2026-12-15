@@ -4,6 +4,7 @@ server/data/*.db-wal
 server/data/*.db-shm
 server/data/*.sqlite*
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties

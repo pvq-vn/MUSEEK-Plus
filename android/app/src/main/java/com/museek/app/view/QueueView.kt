@@ -7,6 +7,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -22,93 +24,72 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.museek.app.controller.MuseekController
 import com.museek.app.model.QueueItem
+import com.museek.app.model.QueueTier
 
 @Composable
 fun QueueView(
     controller: MuseekController,
     onNavigateTab: (Int) -> Unit = {}
 ) {
-    val queue by controller.queue.collectAsState()
-    var showSaveDialog by remember { mutableStateOf(false) }
+    val userQueue by controller.userQueue.collectAsState()
+    val systemQueue by controller.systemQueue.collectAsState()
+    val userQueueRepeat by controller.userQueueRepeat.collectAsState()
 
-    val currentIdx = remember(queue) { queue.indexOfFirst { it.isCurrent } }
-    val currentItem = if (currentIdx >= 0) queue[currentIdx] else null
-    val upcomingItems = remember(queue, currentIdx) {
-        if (currentIdx >= 0) queue.drop(currentIdx + 1) else queue
+    var saveDialogTier by remember { mutableStateOf<QueueTier?>(null) }
+
+    val userCurrentIdx = remember(userQueue) { userQueue.indexOfFirst { it.isCurrent } }
+    val sysCurrentIdx = remember(systemQueue) { systemQueue.indexOfFirst { it.isCurrent } }
+
+    val activeItem = remember(userQueue, systemQueue, userCurrentIdx, sysCurrentIdx) {
+        when {
+            userCurrentIdx >= 0 -> userQueue[userCurrentIdx]
+            sysCurrentIdx >= 0 -> systemQueue[sysCurrentIdx]
+            else -> null
+        }
     }
-    val previousItems = remember(queue, currentIdx) {
-        if (currentIdx > 0) queue.take(currentIdx) else emptyList()
+    val activeIdxInTier = if (activeItem?.tier == QueueTier.USER) userCurrentIdx else sysCurrentIdx
+    val activeTierSize = if (activeItem?.tier == QueueTier.USER) userQueue.size else systemQueue.size
+
+    val userUpcomingItems = remember(userQueue, userCurrentIdx) {
+        if (userCurrentIdx >= 0) userQueue.drop(userCurrentIdx + 1) else userQueue
+    }
+    val userPreviousItems = remember(userQueue, userCurrentIdx) {
+        if (userCurrentIdx > 0) userQueue.take(userCurrentIdx) else emptyList()
+    }
+    val userIndexById = remember(userQueue) {
+        HashMap<Long, Int>(userQueue.size).apply {
+            userQueue.forEachIndexed { index, item -> put(item.queueId, index) }
+        }
+    }
+
+    val sysUpcomingItems = remember(systemQueue, sysCurrentIdx) {
+        if (sysCurrentIdx >= 0) systemQueue.drop(sysCurrentIdx + 1) else systemQueue
+    }
+    val sysPreviousItems = remember(systemQueue, sysCurrentIdx) {
+        if (sysCurrentIdx > 0) systemQueue.take(sysCurrentIdx) else emptyList()
+    }
+    val sysIndexById = remember(systemQueue) {
+        HashMap<Long, Int>(systemQueue.size).apply {
+            systemQueue.forEachIndexed { index, item -> put(item.queueId, index) }
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        // Clear concise explanation card
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-            shape = MaterialTheme.shapes.medium,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                Text(
-                    "Danh sách phát tạm thời: chèn bài phát tiếp, sắp xếp lại hoặc trộn bài mà không làm thay đổi Playlist gốc.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
-
-        // Compact single-line scrollable actions (zero vertical inflation)
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                enabled = queue.size > 1,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                onClick = { controller.shuffleQueue() }
-            ) {
-                Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Trộn ít nghe", maxLines = 1, softWrap = false)
-            }
-            FilledTonalButton(
-                enabled = queue.isNotEmpty(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                onClick = { showSaveDialog = true }
-            ) {
-                Icon(Icons.Default.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Lưu Playlist", maxLines = 1, softWrap = false)
-            }
-            OutlinedButton(
-                enabled = queue.isNotEmpty(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                onClick = { controller.clearQueue() }
-            ) {
-                Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Xóa hết", maxLines = 1, softWrap = false)
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        if (queue.isEmpty()) {
+        if (userQueue.isEmpty() && systemQueue.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(
+                        Icons.AutoMirrored.Filled.QueueMusic,
+                        contentDescription = null,
+                        modifier = Modifier.size(48.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Text("Hàng đợi phát đang trống", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Chọn phát 1 Playlist hoặc nhấn dấu ⋮ ở bất kỳ bài hát nào → \"Phát ngay sau bài đang phát\" / \"Thêm vào cuối hàng đợi\".",
+                        "Chọn phát 1 Playlist để tạo Hàng đợi hệ thống, hoặc nhấn dấu ⋮ ở bất kỳ bài hát nào → \"Phát ngay sau bài đang phát\" / \"Thêm vào cuối hàng đợi\" để thêm vào Hàng đợi người dùng.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -123,8 +104,11 @@ fun QueueView(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(bottom = 16.dp)
             ) {
-                if (currentItem != null) {
-                    item(key = "hdr_now") {
+                // =========================================================================
+                // 1. ĐANG PHÁT (Luôn ở đầu danh sách)
+                // =========================================================================
+                if (activeItem != null) {
+                    item(key = "hdr_now_playing") {
                         Text(
                             "ĐANG PHÁT",
                             style = MaterialTheme.typography.labelMedium,
@@ -132,89 +116,320 @@ fun QueueView(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    item(key = "cur_${currentItem.queueId}") {
+                    item(key = "active_${activeItem.queueId}") {
                         QueueTrackRow(
-                            item = currentItem,
-                            indexInQueue = currentIdx,
-                            totalSize = queue.size,
+                            item = activeItem,
+                            indexInTier = activeIdxInTier,
+                            tierSize = activeTierSize,
                             isCurrent = true,
                             isPlayed = false,
-                            onSelect = { controller.selectQueueItem(currentItem) },
-                            onMoveUp = { if (currentIdx > 0) controller.moveQueueItem(currentIdx, currentIdx - 1) },
-                            onMoveDown = { if (currentIdx < queue.lastIndex) controller.moveQueueItem(currentIdx, currentIdx + 1) },
-                            onRemove = { controller.removeQueueItem(currentItem.queueId) }
+                            onSelect = { controller.selectQueueItem(activeItem) },
+                            onMoveUp = {
+                                if (activeIdxInTier > 0) {
+                                    controller.moveQueueItemInTier(activeItem.tier, activeIdxInTier, activeIdxInTier - 1)
+                                }
+                            },
+                            onMoveDown = {
+                                if (activeIdxInTier in 0 until (activeTierSize - 1)) {
+                                    controller.moveQueueItemInTier(activeItem.tier, activeIdxInTier, activeIdxInTier + 1)
+                                }
+                            },
+                            onRemove = { controller.removeQueueItem(activeItem.queueId) }
                         )
+                    }
+                    if (userQueue.isNotEmpty() || systemQueue.isNotEmpty()) {
+                        item(key = "now_playing_spacer") {
+                            Spacer(Modifier.height(4.dp))
+                        }
                     }
                 }
 
-                if (upcomingItems.isNotEmpty()) {
-                    item(key = "hdr_next") {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "PHÁT TIẾP THEO (${upcomingItems.size} bài)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.Bold
-                        )
+                // =========================================================================
+                // 2. HÀNG ĐỢI NGƯỜI DÙNG (Ưu tiên cao — tự biến mất khi phát hết)
+                // =========================================================================
+                if (userQueue.isNotEmpty()) {
+                    item(key = "user_queue_header") {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.PlaylistPlay,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Text(
+                                        "Hàng đợi người dùng",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Button(
+                                        enabled = userQueue.size > 1,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                        onClick = { controller.shuffleUserQueue() }
+                                    ) {
+                                        Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Trộn", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    if (userQueueRepeat) {
+                                        Button(
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                            onClick = { controller.toggleUserQueueRepeat() }
+                                        ) {
+                                            Icon(Icons.Default.RepeatOn, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Đang lặp", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                            onClick = { controller.toggleUserQueueRepeat() }
+                                        ) {
+                                            Icon(Icons.Default.Repeat, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Lặp lại", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                    FilledTonalButton(
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                        onClick = { saveDialogTier = QueueTier.USER }
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Lưu Playlist", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    OutlinedButton(
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                        onClick = { controller.clearUserQueue() }
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(3.dp))
+                                        Text("Xóa", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                        }
                     }
-                    items(upcomingItems, key = { "up_${it.queueId}" }) { item ->
-                        val actualIdx = queue.indexOfFirst { it.queueId == item.queueId }
+
+                    items(userUpcomingItems, key = { "usr_up_${it.queueId}" }) { item ->
+                        val idx = userIndexById[item.queueId] ?: -1
                         QueueTrackRow(
                             item = item,
-                            indexInQueue = actualIdx,
-                            totalSize = queue.size,
+                            indexInTier = idx,
+                            tierSize = userQueue.size,
                             isCurrent = false,
                             isPlayed = false,
                             onSelect = { controller.selectQueueItem(item) },
-                            onMoveUp = { if (actualIdx > 0) controller.moveQueueItem(actualIdx, actualIdx - 1) },
-                            onMoveDown = { if (actualIdx in 0 until queue.lastIndex) controller.moveQueueItem(actualIdx, actualIdx + 1) },
+                            onMoveUp = { if (idx > 0) controller.moveQueueItemInTier(QueueTier.USER, idx, idx - 1) },
+                            onMoveDown = { if (idx in 0 until userQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.USER, idx, idx + 1) },
                             onRemove = { controller.removeQueueItem(item.queueId) }
                         )
                     }
-                }
 
-                if (previousItems.isNotEmpty()) {
-                    item(key = "hdr_prev") {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "ĐÃ PHÁT TRƯỚC ĐÓ (${previousItems.size} bài)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    items(previousItems, key = { "prev_${it.queueId}" }) { item ->
-                        val actualIdx = queue.indexOfFirst { it.queueId == item.queueId }
+                    items(userPreviousItems, key = { "usr_prev_${it.queueId}" }) { item ->
+                        val idx = userIndexById[item.queueId] ?: -1
                         QueueTrackRow(
                             item = item,
-                            indexInQueue = actualIdx,
-                            totalSize = queue.size,
+                            indexInTier = idx,
+                            tierSize = userQueue.size,
                             isCurrent = false,
                             isPlayed = true,
                             onSelect = { controller.selectQueueItem(item) },
-                            onMoveUp = { if (actualIdx > 0) controller.moveQueueItem(actualIdx, actualIdx - 1) },
-                            onMoveDown = { if (actualIdx in 0 until queue.lastIndex) controller.moveQueueItem(actualIdx, actualIdx + 1) },
+                            onMoveUp = { if (idx > 0) controller.moveQueueItemInTier(QueueTier.USER, idx, idx - 1) },
+                            onMoveDown = { if (idx in 0 until userQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.USER, idx, idx + 1) },
                             onRemove = { controller.removeQueueItem(item.queueId) }
                         )
+                    }
+
+                    if (systemQueue.isNotEmpty()) {
+                        item(key = "tier_divider") {
+                            Spacer(Modifier.height(6.dp))
+                            HorizontalDivider()
+                            Spacer(Modifier.height(4.dp))
+                        }
+                    }
+                }
+
+                // =========================================================================
+                // 3. HÀNG ĐỢI HỆ THỐNG ĐỀ XUẤT
+                // =========================================================================
+                if (systemQueue.isNotEmpty()) {
+                    item(key = "system_queue_header") {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.QueueMusic,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        "Hàng đợi hệ thống đề xuất (${systemQueue.size} bài)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        enabled = systemQueue.size > 1,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        onClick = { controller.shuffleSystemQueue() }
+                                    ) {
+                                        Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Trộn ít nghe", maxLines = 1, softWrap = false)
+                                    }
+                                    FilledTonalButton(
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        onClick = { saveDialogTier = QueueTier.SYSTEM }
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Lưu Playlist", maxLines = 1, softWrap = false)
+                                    }
+                                    OutlinedButton(
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        onClick = { controller.clearSystemQueue() }
+                                    ) {
+                                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Xóa hết", maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (sysUpcomingItems.isNotEmpty()) {
+                        item(key = "sys_hdr_next") {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                if (userQueue.isNotEmpty()) {
+                                    "Sẽ phát sau hàng đợi người dùng"
+                                } else {
+                                    "Phát tiếp theo"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        items(sysUpcomingItems, key = { "sys_up_${it.queueId}" }) { item ->
+                            val actualIdx = sysIndexById[item.queueId] ?: -1
+                            QueueTrackRow(
+                                item = item,
+                                indexInTier = actualIdx,
+                                tierSize = systemQueue.size,
+                                isCurrent = false,
+                                isPlayed = false,
+                                onSelect = { controller.selectQueueItem(item) },
+                                onMoveUp = { if (actualIdx > 0) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx - 1) },
+                                onMoveDown = { if (actualIdx in 0 until systemQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx + 1) },
+                                onRemove = { controller.removeQueueItem(item.queueId) }
+                            )
+                        }
+                    }
+
+                    if (sysPreviousItems.isNotEmpty()) {
+                        item(key = "sys_hdr_prev") {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Đã phát trước đó",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        items(sysPreviousItems, key = { "sys_prev_${it.queueId}" }) { item ->
+                            val actualIdx = sysIndexById[item.queueId] ?: -1
+                            QueueTrackRow(
+                                item = item,
+                                indexInTier = actualIdx,
+                                tierSize = systemQueue.size,
+                                isCurrent = false,
+                                isPlayed = true,
+                                onSelect = { controller.selectQueueItem(item) },
+                                onMoveUp = { if (actualIdx > 0) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx - 1) },
+                                onMoveDown = { if (actualIdx in 0 until systemQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx + 1) },
+                                onRemove = { controller.removeQueueItem(item.queueId) }
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
-    if (showSaveDialog) {
-        var name by remember { mutableStateOf("Hàng đợi đã lưu") }
+    saveDialogTier?.let { tier ->
+        val defaultTitle = if (tier == QueueTier.USER) "Hàng đợi ưu tiên đã lưu" else "Hàng đợi hệ thống đã lưu"
+        var name by remember(tier) { mutableStateOf(defaultTitle) }
         AlertDialog(
-            onDismissRequest = { showSaveDialog = false },
-            title = { Text("Lưu hàng đợi thành Playlist") },
-            text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Tên Playlist") }, singleLine = true) },
+            onDismissRequest = { saveDialogTier = null },
+            title = {
+                Text(
+                    if (tier == QueueTier.USER) "Lưu Hàng đợi người dùng thành Playlist"
+                    else "Lưu Hàng đợi hệ thống thành Playlist"
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Tên Playlist") },
+                    singleLine = true
+                )
+            },
             confirmButton = {
                 Button(onClick = {
-                    controller.saveQueueAsPlaylist(name)
-                    showSaveDialog = false
+                    if (tier == QueueTier.USER) {
+                        controller.saveUserQueueAsPlaylist(name)
+                    } else {
+                        controller.saveSystemQueueAsPlaylist(name)
+                    }
+                    saveDialogTier = null
                 }) { Text("Lưu") }
             },
-            dismissButton = { TextButton(onClick = { showSaveDialog = false }) { Text("Hủy") } }
+            dismissButton = {
+                TextButton(onClick = { saveDialogTier = null }) { Text("Hủy") }
+            }
         )
     }
 }
@@ -222,8 +437,8 @@ fun QueueView(
 @Composable
 private fun QueueTrackRow(
     item: QueueItem,
-    indexInQueue: Int,
-    totalSize: Int,
+    indexInTier: Int,
+    tierSize: Int,
     isCurrent: Boolean,
     isPlayed: Boolean,
     onSelect: () -> Unit,
@@ -264,15 +479,15 @@ private fun QueueTrackRow(
                 Text(
                     "${item.track.artist} • ${item.track.userPlayCount} lượt",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onMoveUp, enabled = indexInQueue > 0, modifier = Modifier.size(30.dp)) {
+            IconButton(onClick = onMoveUp, enabled = indexInTier > 0, modifier = Modifier.size(30.dp)) {
                 Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Lên", modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = onMoveDown, enabled = indexInQueue in 0 until (totalSize - 1), modifier = Modifier.size(30.dp)) {
+            IconButton(onClick = onMoveDown, enabled = indexInTier in 0 until (tierSize - 1), modifier = Modifier.size(30.dp)) {
                 Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Xuống", modifier = Modifier.size(20.dp))
             }
             IconButton(onClick = onRemove, modifier = Modifier.size(30.dp)) {

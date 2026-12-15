@@ -341,7 +341,73 @@ function collectRawBrowsePlaylistItems(root, out, seenIds) {
   walk(root);
 }
 
-function findContinuationToken(root, seenTokens) {
+export function findContinuationToken(root, seenTokens) {
+  const extractItemToken = (item) => {
+    if (!item || typeof item !== 'object') return null;
+    const ciTok = item.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+    if (ciTok && !seenTokens.has(ciTok)) return ciTok;
+    const vmCmd = item.continuationItemViewModel?.continuationCommand;
+    const vmTok = vmCmd?.innertubeCommand?.continuationCommand?.token || vmCmd?.token;
+    if (vmTok && !seenTokens.has(vmTok)) return vmTok;
+    const nextTok = item.nextContinuationData?.continuation;
+    if (nextTok && !seenTokens.has(nextTok)) return nextTok;
+    return null;
+  };
+
+  const scanArray = (arr) => {
+    if (!Array.isArray(arr)) return null;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const tok = extractItemToken(arr[i]);
+      if (tok) return tok;
+    }
+    return null;
+  };
+
+  // 1. Continuation page responses (appendContinuationItemsAction)
+  if (Array.isArray(root?.onResponseReceivedActions)) {
+    for (const act of root.onResponseReceivedActions) {
+      const tok = scanArray(act?.appendContinuationItemsAction?.continuationItems);
+      if (tok) return tok;
+    }
+    return null;
+  }
+
+  // 2. Classic / YTM continuationContents
+  if (root?.continuationContents) {
+    const plc = root.continuationContents.playlistVideoListContinuation;
+    if (plc) return scanArray(plc.continuations) || scanArray(plc.contents);
+    const msc = root.continuationContents.musicPlaylistShelfContinuation;
+    if (msc) return scanArray(msc.continuations) || scanArray(msc.contents);
+    return null;
+  }
+
+  // 3. Initial browse page: ONLY scan sectionListRenderer.contents[0] (the actual playlist),
+  // ignoring sortFilterSubMenuRenderer menu tokens AND sectionListRenderer.contents[1] recommended shelf!
+  const twoCol = root?.contents?.twoColumnBrowseResultsRenderer;
+  const primarySections = twoCol?.tabs?.[0]?.tabRenderer?.content?.sectionListRenderer?.contents;
+  if (Array.isArray(primarySections) && primarySections.length > 0) {
+    const itemSecContents = primarySections[0]?.itemSectionRenderer?.contents;
+    if (Array.isArray(itemSecContents)) {
+      const directTok = scanArray(itemSecContents);
+      if (directTok) return directTok;
+      for (const entry of itemSecContents) {
+        const pvl = entry?.playlistVideoListRenderer;
+        if (pvl) {
+          const tok = scanArray(pvl.contents) || scanArray(pvl.continuations);
+          if (tok) return tok;
+        }
+      }
+    }
+    return null;
+  }
+
+  // 4. YouTube Music secondaryContents playlist shelf
+  const ytmShelf = twoCol?.secondaryContents?.sectionListRenderer?.contents?.[0]?.musicPlaylistShelfRenderer;
+  if (ytmShelf) {
+    return scanArray(ytmShelf.contents) || scanArray(ytmShelf.continuations);
+  }
+
+  // Fallback generic walk skipping sortFilterSubMenuRenderer & header
   let found = null;
   const walk = (node) => {
     if (found || !node || typeof node !== 'object') return;
@@ -349,16 +415,14 @@ function findContinuationToken(root, seenTokens) {
       for (const el of node) walk(el);
       return;
     }
-    const tok = node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token
-      || node.continuationCommand?.token
-      || node.nextContinuationData?.continuation
-      || null;
-    if (tok && !seenTokens.has(tok)) {
+    if (node.sortFilterSubMenuRenderer) return;
+    const tok = extractItemToken(node);
+    if (tok) {
       found = tok;
       return;
     }
-    for (const val of Object.values(node)) {
-      if (found) break;
+    for (const [k, val] of Object.entries(node)) {
+      if (found || k === 'sortFilterSubMenuRenderer' || k === 'header') continue;
       walk(val);
     }
   };
@@ -862,6 +926,7 @@ export class YouTubeService {
       });
     }
 
+    let emptyStreak = 0;
     while (nextTok && tracks.length < maxItems && pageIndex < 500) {
       pageIndex++;
       seenTokens.add(nextTok);
@@ -879,6 +944,8 @@ export class YouTubeService {
         if (tracks.length >= maxItems) break;
         tracks.push(t);
       }
+      if (batch.length > 0) emptyStreak = 0;
+      else emptyStreak++;
       nextTok = tracks.length < maxItems ? findContinuationToken(json, seenTokens) : null;
       if (onPage && batch.length > 0) {
         await onPage({
@@ -891,7 +958,7 @@ export class YouTubeService {
           hasMore: Boolean(nextTok)
         });
       }
-      if (batch.length === 0 && seenTokens.size > 2) break;
+      if (emptyStreak >= 3) break;
     }
 
     return {

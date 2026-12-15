@@ -1,6 +1,7 @@
 package com.museek.app
 
 import com.museek.app.model.*
+import com.museek.app.service.AppUpdateService
 import com.museek.app.service.StreamHeaderRegistry
 import com.museek.app.service.YouTubeHistoryTracker
 import com.museek.app.service.YouTubeInnerTubeClient
@@ -237,5 +238,260 @@ class MuseekCoreTest {
         assertEquals("VN", YouTubeInnerTubeClient.decodeChartCountryCode("EidleHBsb3JlX2NoYXJ0c19jb3VudHJ5X21lbnVfMzE2NzY2NTY3Vk4gkQEoAQ%3D%3D"))
         assertEquals("ZZ", YouTubeInnerTubeClient.decodeChartCountryCode("EidleHBsb3JlX2NoYXJ0c19jb3VudHJ5X21lbnVfMzE2NzY2NTY3WlogkQEoAQ%3D%3D"))
         assertNull(YouTubeInnerTubeClient.decodeChartCountryCode(""))
+
+        // Deferred ExoPlayer ResolvingDataSource URI roundtrip (used for gapless screen-off native queue)
+        val deferredUri = StreamHeaderRegistry.buildDeferredAudioUriString("yt:kPa7bsKwL-c")
+        assertTrue(deferredUri.startsWith("museek://resolve/audio?trackId="))
+        assertEquals("yt:kPa7bsKwL-c", StreamHeaderRegistry.parseDeferredTrackId(deferredUri))
+        assertNull(StreamHeaderRegistry.parseDeferredTrackId("https://rr1.googlevideo.com/videoplayback"))
+    }
+
+    @Test
+    fun canonicalizeSourceUrlNormalizesYouTubeVariantsAndPreservesOtherUrls() {
+        assertEquals(
+            "https://www.youtube.com/playlist?list=PL_TEST_123",
+            MuseekDatabase.canonicalizeSourceUrl("https://music.youtube.com/playlist?list=VLPL_TEST_123&si=abcXYZ")
+        )
+        assertEquals(
+            "https://www.youtube.com/playlist?list=PL_TEST_123",
+            MuseekDatabase.canonicalizeSourceUrl("https://youtube.com/playlist?list=PL_TEST_123")
+        )
+        assertEquals(
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+            MuseekDatabase.canonicalizeSourceUrl("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
+        )
+    }
+
+    @Test
+    fun findPlaylistContinuationTokenIgnoresSortMenuAndRecommendedShelf() {
+        val client = YouTubeInnerTubeClient()
+        val initialPage = JSONObject(
+            """
+            {
+              "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [
+                            {
+                              "itemSectionRenderer": {
+                                "header": {
+                                  "sortFilterSubMenuRenderer": {
+                                    "subMenuItems": [{
+                                      "serviceEndpoint": {
+                                        "continuationCommand": { "token": "BAD_SORT_TOKEN" }
+                                      }
+                                    }]
+                                  }
+                                },
+                                "contents": [
+                                  { "lockupViewModel": { "contentId": "v1" } },
+                                  {
+                                    "continuationItemViewModel": {
+                                      "continuationCommand": {
+                                        "innertubeCommand": {
+                                          "continuationCommand": { "token": "REAL_PAGE_2" }
+                                        }
+                                      }
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "continuationItemViewModel": {
+                                "continuationCommand": {
+                                  "innertubeCommand": {
+                                    "continuationCommand": { "token": "BAD_RECOMMENDED_SHELF" }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+            """.trimIndent()
+        )
+
+        assertEquals("REAL_PAGE_2", client.findPlaylistContinuationToken(initialPage, emptySet()))
+        assertNull(client.findPlaylistContinuationToken(initialPage, setOf("REAL_PAGE_2")))
+
+        val contPage = JSONObject(
+            """
+            {
+              "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                  "continuationItems": [
+                    { "lockupViewModel": { "contentId": "v101" } },
+                    {
+                      "continuationItemRenderer": {
+                        "continuationEndpoint": {
+                          "continuationCommand": { "token": "REAL_PAGE_3" }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }]
+            }
+            """.trimIndent()
+        )
+        assertEquals("REAL_PAGE_3", client.findPlaylistContinuationToken(contPage, setOf("REAL_PAGE_2")))
+        assertNull(client.findPlaylistContinuationToken(contPage, setOf("REAL_PAGE_2", "REAL_PAGE_3")))
+    }
+
+    @Test
+    fun twoTierQueuePlannerPrioritizesUserQueuePreShufflesOnLastTrackAndHandlesEdgeCases() {
+        val sysTracks = (0 until 5118).map { i ->
+            Track(
+                id = "yt:s_$i",
+                sourceId = "s_$i",
+                title = "System Song $i",
+                artist = "Artist",
+                userPlayCount = if (i < 50) 2 else if (i < 150) 1 else 0
+            )
+        }
+        val sysQueue = sysTracks.mapIndexed { idx, t ->
+            QueueItem(
+                queueId = 1000L + idx,
+                queuePosition = idx,
+                sourcePlaylistId = "pl_merged",
+                isCurrent = idx == 0,
+                track = t,
+                tier = QueueTier.SYSTEM
+            )
+        }
+
+        val u1 = QueueItem(1L, 0, null, isCurrent = false, track = Track(id = "yt:u1", sourceId = "u1", title = "User 1", artist = "U"), tier = QueueTier.USER)
+        val u2 = QueueItem(2L, 1, null, isCurrent = false, track = sysTracks[500], tier = QueueTier.USER) // also exists in systemQueue!
+        val userQueue = listOf(u1, u2)
+
+        // 1. Playing in SYSTEM while USER queue exists -> lookahead prioritizes USER [u1, u2] first!
+        val lookaheadFromSystem = TwoTierQueuePlanner.buildExoLookaheadEntries(
+            userQueue = userQueue,
+            systemQueue = sysQueue,
+            userQueueRepeat = false,
+            preShuffledSystem = null,
+            limit = 5
+        )
+        assertEquals(5, lookaheadFromSystem.size)
+        assertEquals("yt:u1", lookaheadFromSystem[0].track.id)
+        assertEquals(StreamHeaderRegistry.MEDIA_TIER_USER, lookaheadFromSystem[0].mediaTier)
+        assertEquals("yt:s_500", lookaheadFromSystem[1].track.id)
+        assertEquals(StreamHeaderRegistry.MEDIA_TIER_USER, lookaheadFromSystem[1].mediaTier)
+        assertEquals(StreamHeaderRegistry.MEDIA_TIER_SYSTEM, lookaheadFromSystem[2].mediaTier)
+
+        // 2. Playing u1 (NOT last track of USER) -> shouldPreShuffleSystemQueue MUST be null
+        val userAtFirst = listOf(u1.copy(isCurrent = true), u2.copy(isCurrent = false))
+        val sysNoCurrent = sysQueue.map { it.copy(isCurrent = false) }
+        assertNull(TwoTierQueuePlanner.shouldPreShuffleSystemQueue(userAtFirst, sysNoCurrent, userQueueRepeat = false))
+
+        // 3. Playing u2 (LAST track of USER) -> shouldPreShuffleSystemQueue triggers with u2!
+        val userAtLast = listOf(u1.copy(isCurrent = false), u2.copy(isCurrent = true))
+        val trigger = TwoTierQueuePlanner.shouldPreShuffleSystemQueue(userAtLast, sysNoCurrent, userQueueRepeat = false)
+        assertNotNull(trigger)
+        assertEquals(u2.queueId, trigger!!.queueId)
+
+        // 4. Repeat ON on User Queue -> shouldPreShuffleSystemQueue is null AND lookahead loops USER [u1, u2, ...]
+        assertNull(TwoTierQueuePlanner.shouldPreShuffleSystemQueue(userAtLast, sysNoCurrent, userQueueRepeat = true))
+        val repeatLookahead = TwoTierQueuePlanner.buildExoLookaheadEntries(
+            userQueue = userAtLast,
+            systemQueue = sysNoCurrent,
+            userQueueRepeat = true,
+            preShuffledSystem = null,
+            limit = 4
+        )
+        assertEquals(listOf("yt:u1", "yt:s_500", "yt:u1", "yt:s_500"), repeatLookahead.map { it.track.id })
+        assertTrue(repeatLookahead.all { it.mediaTier == StreamHeaderRegistry.MEDIA_TIER_USER })
+
+        // 5. Edge case: while u2 is playing, user appends u3 -> u2 is NO LONGER last track, trigger becomes null!
+        val u3 = QueueItem(3L, 2, null, isCurrent = false, track = Track(id = "yt:u3", sourceId = "u3", title = "User 3", artist = "U"), tier = QueueTier.USER)
+        val userAppended = listOf(u1.copy(isCurrent = false), u2.copy(isCurrent = true), u3)
+        assertNull(TwoTierQueuePlanner.shouldPreShuffleSystemQueue(userAppended, sysNoCurrent, userQueueRepeat = false))
+
+        // Once playback advances to u3 (new last track), pre-shuffle triggers again for u3!
+        val userAtNewLast = listOf(u1.copy(isCurrent = false), u2.copy(isCurrent = false), u3.copy(isCurrent = true))
+        assertEquals(u3.queueId, TwoTierQueuePlanner.shouldPreShuffleSystemQueue(userAtNewLast, sysNoCurrent, userQueueRepeat = false)?.queueId)
+
+        // 6. Pre-shuffle reuses ShuffleEngine across ALL 5,118 tracks, respects least-played priority, and avoids repeating active last user track at index 0
+        val preShuffled = TwoTierQueuePlanner.computePreShuffledSystemTracks(
+            systemTracks = sysTracks,
+            activeLastUserTrackId = u2.track.id,
+            mode = ShuffleMode.LEAST_PLAYED_TIER,
+            random = Random(12345L)
+        )
+        assertEquals(5118, preShuffled.size)
+        assertNotEquals(u2.track.id, preShuffled.first().id)
+        assertEquals(0, preShuffled.first().userPlayCount) // 0-play tier strictly first
+        assertEquals(0, preShuffled.first { it.id == u2.track.id }.userPlayCount) // Original DB playCount preserved (not mutated)
+
+        // 7. When preShuffled is ready on last USER track -> ExoPlayer lookahead emits MEDIA_TIER_PRESHUFFLED_SYSTEM seamlessly!
+        val stagedLookahead = TwoTierQueuePlanner.buildExoLookaheadEntries(
+            userQueue = userAtLast,
+            systemQueue = sysNoCurrent,
+            userQueueRepeat = false,
+            preShuffledSystem = preShuffled,
+            limit = 10
+        )
+        assertEquals(10, stagedLookahead.size)
+        assertTrue(stagedLookahead.all { it.mediaTier == StreamHeaderRegistry.MEDIA_TIER_PRESHUFFLED_SYSTEM })
+        assertEquals(preShuffled.take(10).map { it.id }, stagedLookahead.map { it.track.id })
+    }
+
+    @Test
+    fun appUpdateServiceSemVerAndReleaseAssetParsingWorkAccurately() {
+        assertEquals("1.2.0", AppUpdateService.normalizeVersion("v1.2.0"))
+        assertEquals("1.10.3", AppUpdateService.normalizeVersion("V1.10.3-beta.1"))
+
+        assertTrue(AppUpdateService.isRemoteVersionNewer("1.1.0", "v1.2.0"))
+        assertTrue(AppUpdateService.isRemoteVersionNewer("1.2.0", "1.10.0"))
+        assertTrue(AppUpdateService.isRemoteVersionNewer("1.1.0", "2.0"))
+        assertFalse(AppUpdateService.isRemoteVersionNewer("1.1.0", "v1.1.0"))
+        assertFalse(AppUpdateService.isRemoteVersionNewer("1.2.0", "v1.1.9"))
+
+        val releaseJson = JSONObject(
+            """
+            {
+              "tag_name": "v1.2.0",
+              "name": "MUSEEK+ v1.2.0",
+              "draft": false,
+              "html_url": "https://github.com/pvq-vn/MUSEEK-Plus/releases/tag/v1.2.0",
+              "body": "- Sửa lỗi đồng bộ\n- Tối ưu giao diện",
+              "published_at": "2026-12-16T10:00:00Z",
+              "assets": [
+                {
+                  "name": "checksums.txt",
+                  "browser_download_url": "https://github.com/pvq-vn/MUSEEK-Plus/releases/download/v1.2.0/checksums.txt",
+                  "size": 128
+                },
+                {
+                  "name": "MUSEEK-Plus-v1.2.0-android.apk",
+                  "browser_download_url": "https://github.com/pvq-vn/MUSEEK-Plus/releases/download/v1.2.0/MUSEEK-Plus-v1.2.0-android.apk",
+                  "size": 21500000
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val parsedNew = AppUpdateService.parseReleaseIfNewer(releaseJson, "1.1.0")
+        assertNotNull(parsedNew)
+        assertEquals("1.2.0", parsedNew!!.latestVersion)
+        assertEquals("1.1.0", parsedNew.currentVersion)
+        assertEquals("MUSEEK-Plus-v1.2.0-android.apk", parsedNew.apkFileName)
+        assertEquals("https://github.com/pvq-vn/MUSEEK-Plus/releases/download/v1.2.0/MUSEEK-Plus-v1.2.0-android.apk", parsedNew.apkDownloadUrl)
+        assertEquals(21500000L, parsedNew.apkSizeBytes)
+
+        // Same version -> no update
+        assertNull(AppUpdateService.parseReleaseIfNewer(releaseJson, "1.2.0"))
+        // Draft release -> ignored
+        val draftJson = JSONObject(releaseJson.toString()).put("draft", true)
+        assertNull(AppUpdateService.parseReleaseIfNewer(draftJson, "1.0.0"))
     }
 }

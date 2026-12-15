@@ -262,6 +262,7 @@ export class SettingsController {
     const playlists = this.db.prepare('SELECT * FROM playlists ORDER BY created_at ASC').all();
     const tracks = this.db.prepare('SELECT * FROM tracks').all();
     const playlistTracks = this.db.prepare('SELECT * FROM playlist_tracks ORDER BY playlist_id, position ASC').all();
+    const playlistMergedSources = this.db.prepare('SELECT playlist_id, source_url, source_title, source_type FROM playlist_merged_sources ORDER BY playlist_id, added_at ASC').all();
     const settings = this.settings.getAll();
     const ytCreds = this.accounts.getAccountCredentials('youtube');
 
@@ -270,6 +271,7 @@ export class SettingsController {
       playlists,
       tracks,
       playlistTracks,
+      playlistMergedSources,
       settings,
       youtubeCookie: ytCreds?.credentials?.cookie || null,
       youtubeDisplayName: ytCreds?.display_name || null
@@ -277,7 +279,7 @@ export class SettingsController {
   };
 
   importSync = (req, res) => {
-    const { playlists = [], tracks = [], playlistTracks = [], settings = {}, youtubeCookie, youtubeDisplayName } = req.body || {};
+    const { playlists = [], tracks = [], playlistTracks = [], playlistMergedSources = [], settings = {}, youtubeCookie, youtubeDisplayName } = req.body || {};
     if (Array.isArray(tracks) && tracks.length > 0) {
       this.tracks.bulkUpsertTracks(tracks);
     }
@@ -294,6 +296,17 @@ export class SettingsController {
     }
     for (const [plId, tIds] of grouped.entries()) {
       this.playlists.addTracksToPlaylist(plId, tIds);
+    }
+    if (Array.isArray(playlistMergedSources) && playlistMergedSources.length > 0) {
+      const sourcesByPl = new Map();
+      for (const s of playlistMergedSources) {
+        if (!s?.playlist_id || !s?.source_url) continue;
+        if (!sourcesByPl.has(s.playlist_id)) sourcesByPl.set(s.playlist_id, []);
+        sourcesByPl.get(s.playlist_id).push(s);
+      }
+      for (const [plId, srcs] of sourcesByPl.entries()) {
+        this.playlists.recordMergedSources(plId, srcs);
+      }
     }
     if (settings && typeof settings === 'object') {
       this.settings.setMany(settings);

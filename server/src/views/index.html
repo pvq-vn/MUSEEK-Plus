@@ -64,6 +64,7 @@
         <div class="topbar-left">
           <h1 id="page-title" class="page-title">Thư viện Playlist</h1>
           <span id="yt-connection-pill" class="status-pill is-off" title="Trạng thái đồng bộ lịch sử YouTube">YT: Chưa kết nối</span>
+          <span id="auto-sync-pill" class="status-pill sync-pill-running hidden" title="Đang tự động đồng bộ playlist ngầm">↻ Đang đồng bộ ngầm...</span>
         </div>
         <div class="topbar-actions">
           <button type="button" class="btn btn-sm btn-secondary" id="btn-theme-toggle" aria-label="Chuyển giao diện sáng/tối">
@@ -140,6 +141,9 @@
                     </button>
                     <button type="button" class="btn btn-secondary hidden" id="btn-detail-sync">
                       ↻ Đồng bộ nguồn
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-detail-sources" title="Xem hoặc thêm danh sách link nguồn đồng bộ của playlist này">
+                      ⚙ Nguồn đồng bộ
                     </button>
                     <button type="button" class="btn btn-danger-outline" id="btn-delete-playlist">
                       Xóa Playlist
@@ -454,10 +458,16 @@
   <dialog id="dlg-merge-playlists" closedby="any" aria-labelledby="dlg-merge-title">
     <h1 id="dlg-merge-title">Nối nhiều Playlist thành một</h1>
     <form method="dialog" id="form-merge-playlists" class="dialog-form">
-      <p class="muted">Chọn 2 hoặc nhiều playlist để gộp không giới hạn số lượng bài hát.</p>
-      <div id="merge-source-list" class="checkbox-list scroller"></div>
+      <p class="muted">Chọn các playlist nguồn để gộp không giới hạn số lượng bài hát. Danh sách link nguồn của tất cả playlist đã gộp sẽ được giữ nguyên kể cả khi bạn xóa playlist cũ sau đó.</p>
       <div class="form-field">
-        <label for="input-merge-name">Tên Playlist sau khi nối</label>
+        <label for="select-merge-target">Gộp vào</label>
+        <select id="select-merge-target" name="targetPlaylistId">
+          <option value="">-- Tạo Playlist mới --</option>
+        </select>
+      </div>
+      <div id="merge-source-list" class="checkbox-list scroller"></div>
+      <div class="form-field" id="merge-new-name-wrap">
+        <label for="input-merge-name">Tên Playlist sau khi nối (khi tạo mới)</label>
         <input id="input-merge-name" name="newPlaylistName" type="text" autofocus placeholder="Playlist Tổng Hợp">
       </div>
       <label class="checkbox-inline">
@@ -473,17 +483,29 @@
 
   <dialog id="dlg-add-to-playlist" closedby="any" aria-labelledby="dlg-add-pl-title">
     <h1 id="dlg-add-pl-title">Thêm bài hát vào Playlist</h1>
-    <form method="dialog" id="form-add-to-playlist" class="dialog-form">
+    <div class="dialog-form">
       <p id="add-to-pl-track-name" class="muted"></p>
-      <div class="form-field">
-        <label for="select-add-to-pl">Chọn Playlist</label>
-        <select id="select-add-to-pl" autofocus></select>
-      </div>
+      <div id="add-to-pl-list" class="add-pl-list scroller" aria-live="polite"></div>
       <div class="dialog-actions">
-        <button type="submit" value="cancel" class="btn btn-secondary" formnovalidate>Hủy</button>
-        <button type="submit" value="confirm" class="btn btn-primary">Thêm ngay</button>
+        <button type="button" id="btn-close-add-to-pl" class="btn btn-secondary" autofocus>Đóng</button>
       </div>
-    </form>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-playlist-sources" closedby="any" aria-labelledby="dlg-sources-title">
+    <h1 id="dlg-sources-title">Nguồn đồng bộ của Playlist</h1>
+    <div class="dialog-form">
+      <p class="muted">Tất cả link playlist nguồn (bao gồm cả playlist đã gộp và xóa khỏi thư viện) sẽ được quét khi đồng bộ tự động hoặc thủ công.</p>
+      <div id="playlist-sources-list" class="sources-list scroller"></div>
+      <form id="form-add-pl-source" class="row-actions">
+        <input id="input-add-source-url" type="url" required placeholder="Dán thêm link playlist YouTube (https://www.youtube.com/playlist?list=...)">
+        <button type="submit" class="btn btn-sm btn-primary">+ Thêm nguồn</button>
+      </form>
+      <div class="dialog-actions">
+        <button type="button" id="btn-sources-sync-now" class="btn btn-primary">↻ Đồng bộ ngay</button>
+        <button type="button" id="btn-close-pl-sources" class="btn btn-secondary" autofocus>Đóng</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="dlg-connect-account" closedby="any" aria-labelledby="dlg-account-title">

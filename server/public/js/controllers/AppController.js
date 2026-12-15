@@ -40,6 +40,56 @@ export class AppController {
     });
 
     await this.refreshAll();
+    this._triggerAutoSyncOnStartup();
+  }
+
+  async _triggerAutoSyncOnStartup() {
+    const pill = document.getElementById('auto-sync-pill');
+    try {
+      const res = await this.api.syncAllPlaylists(false);
+      if (!res?.started) return;
+      pill?.classList.remove('hidden');
+      this._pollBackgroundSyncQuietly(pill);
+    } catch {
+      pill?.classList.add('hidden');
+    }
+  }
+
+  _pollBackgroundSyncQuietly(pill) {
+    clearInterval(this._bgAutoSyncTimer);
+    let lastAdded = 0;
+    const startedAt = Date.now();
+    const tick = async () => {
+      try {
+        const res = await this.api.getAccountSyncStatus();
+        const auto = res?.status?.autoSync;
+        const added = Number(auto?.totalAdded || 0);
+        if (added > lastAdded) {
+          lastAdded = added;
+          await this.refreshPlaylistsOnly();
+          if (this.state.selectedPlaylistId) {
+            await this.openPlaylist(this.state.selectedPlaylistId, { page: this.state.playlistPage });
+          }
+        }
+        const done = !auto || !auto.running;
+        const timedOut = Date.now() - startedAt > 5 * 60 * 1000;
+        if (done || timedOut) {
+          clearInterval(this._bgAutoSyncTimer);
+          pill?.classList.add('hidden');
+          if (added > 0) {
+            await this.refreshPlaylistsOnly();
+            if (this.state.selectedPlaylistId) {
+              await this.openPlaylist(this.state.selectedPlaylistId, { page: this.state.playlistPage });
+            }
+            this.showToast(`Tự động đồng bộ: đã thêm ${added} bài mới từ các nguồn playlist.`);
+          }
+        }
+      } catch {
+        clearInterval(this._bgAutoSyncTimer);
+        pill?.classList.add('hidden');
+      }
+    };
+    this._bgAutoSyncTimer = setInterval(tick, 2200);
   }
 
   showToast(msg) {
@@ -206,8 +256,22 @@ export class AppController {
 
     // Merge Playlists Dialog
     const dlgMerge = document.getElementById('dlg-merge-playlists');
-    this._openMergeDialog = (preselectedIds = []) => {
+    const mergeTargetSel = document.getElementById('select-merge-target');
+    const mergeNameWrap = document.getElementById('merge-new-name-wrap');
+    const syncMergeTargetVisibility = () => {
+      if (!mergeNameWrap || !mergeTargetSel) return;
+      mergeNameWrap.classList.toggle('hidden', Boolean(mergeTargetSel.value));
+    };
+    mergeTargetSel?.addEventListener('change', syncMergeTargetVisibility);
+
+    this._openMergeDialog = (preselectedIds = [], defaultTargetId = '') => {
       const preSet = new Set(Array.isArray(preselectedIds) ? preselectedIds : (preselectedIds ? [preselectedIds] : []));
+      if (mergeTargetSel) {
+        mergeTargetSel.innerHTML = '<option value="">-- Tạo Playlist mới --</option>'
+          + this.state.playlists.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${p.track_count} bài)</option>`).join('');
+        mergeTargetSel.value = defaultTargetId || '';
+        syncMergeTargetVisibility();
+      }
       const list = document.getElementById('merge-source-list');
       list.innerHTML = this.state.playlists.map((p) => `
         <label class="checkbox-inline">
@@ -217,20 +281,29 @@ export class AppController {
       `).join('') || '<p class="muted">Cần ít nhất 2 playlist để nối.</p>';
       dlgMerge.showModal();
     };
-    document.getElementById('btn-open-merge')?.addEventListener('click', () => this._openMergeDialog([]));
-    document.getElementById('btn-lib-merge')?.addEventListener('click', () => this._openMergeDialog([]));
-    document.getElementById('btn-detail-merge')?.addEventListener('click', () => this._openMergeDialog(this.state.selectedPlaylistId ? [this.state.selectedPlaylistId] : []));
+    document.getElementById('btn-open-merge')?.addEventListener('click', () => this._openMergeDialog([], ''));
+    document.getElementById('btn-lib-merge')?.addEventListener('click', () => this._openMergeDialog([], ''));
+    document.getElementById('btn-detail-merge')?.addEventListener('click', () => this._openMergeDialog([], this.state.selectedPlaylistId || ''));
     document.getElementById('form-merge-playlists')?.addEventListener('submit', async (e) => {
       if (e.submitter?.value !== 'confirm') return;
+      const targetPlaylistId = mergeTargetSel?.value || null;
       const checked = [...document.querySelectorAll('input[name="mergeSrc"]:checked')].map((i) => i.value);
-      if (checked.length < 2) {
-        this.showToast('Hãy chọn ít nhất 2 playlist để nối.');
+      const minNeeded = targetPlaylistId ? 1 : 2;
+      if (checked.length < minNeeded) {
+        this.showToast(targetPlaylistId
+          ? 'Hãy chọn ít nhất 1 playlist nguồn để gộp vào playlist đích.'
+          : 'Hãy chọn ít nhất 2 playlist để nối.');
         return;
       }
       const newPlaylistName = document.getElementById('input-merge-name').value.trim();
       const deduplicate = document.getElementById('input-merge-dedupe').checked;
       try {
-        const res = await this.api.mergePlaylists({ sourcePlaylistIds: checked, newPlaylistName, deduplicate });
+        const res = await this.api.mergePlaylists({
+          sourcePlaylistIds: checked,
+          targetPlaylistId,
+          newPlaylistName,
+          deduplicate
+        });
         this._multiSelectMode = false;
         this._multiSelectedIds.clear();
         this.showToast(`Đã nối thành công: "${res.playlist.name}" (${res.playlist.track_count} bài)`);
@@ -264,32 +337,143 @@ export class AppController {
       }
     });
 
-    // Add Track To Playlist Dialog
-    document.getElementById('form-add-to-playlist')?.addEventListener('submit', async (e) => {
-      if (e.submitter?.value !== 'confirm') return;
-      const plId = document.getElementById('select-add-to-pl').value;
+    // Add Track To Playlist Dialog (visual checklist with "Đã có" status & duplicate guard)
+    const dlgAddToPl = document.getElementById('dlg-add-to-playlist');
+    const addToPlList = document.getElementById('add-to-pl-list');
+    document.getElementById('btn-close-add-to-pl')?.addEventListener('click', () => dlgAddToPl?.close());
+    addToPlList?.addEventListener('click', async (e) => {
+      const row = e.target.closest('[data-add-pl-id]');
+      if (!row || row.disabled || row.dataset.included === 'true') return;
+      const plId = row.dataset.addPlId;
       const track = this.state.pendingTrackForPlaylist;
       if (!plId || !track) return;
+
+      row.disabled = true;
+      const statusEl = row.querySelector('.add-pl-status');
+      if (statusEl) statusEl.textContent = 'Đang thêm...';
       try {
-        await this.api.addTracksToPlaylist(plId, { track });
-        this.showToast(`Đã thêm "${track.title}" vào playlist`);
+        const res = await this.api.addTracksToPlaylist(plId, { track });
+        row.dataset.included = 'true';
+        row.classList.add('is-included');
+        if (statusEl) {
+          statusEl.className = 'add-pl-status badge-included';
+          statusEl.textContent = '✓ Đã có';
+        }
+        const countEl = row.querySelector('.add-pl-count');
+        if (countEl && res.playlist) {
+          countEl.textContent = `${res.playlist.track_count} bài hát`;
+        }
+        this.showToast(res.added > 0
+          ? `Đã thêm "${track.title}" vào "${res.playlist?.name || 'playlist'}"`
+          : `"${track.title}" đã có trong playlist này.`);
         await this.refreshPlaylistsOnly();
+        if (this.state.selectedPlaylistId === plId) {
+          await this.openPlaylist(plId, { page: this.state.playlistPage });
+        }
       } catch (err) {
+        row.disabled = false;
+        if (statusEl) statusEl.textContent = '+ Thêm';
         this.showToast(err.message);
       }
     });
+
+    // Playlist Sync Sources Dialog
+    const dlgSources = document.getElementById('dlg-playlist-sources');
+    document.getElementById('btn-close-pl-sources')?.addEventListener('click', () => dlgSources?.close());
+    document.getElementById('btn-detail-sources')?.addEventListener('click', () => this.openPlaylistSourcesModal());
+    document.getElementById('form-add-pl-source')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const plId = this.state.selectedPlaylistId;
+      const input = document.getElementById('input-add-source-url');
+      const url = input?.value?.trim() || '';
+      if (!plId || !url) return;
+      try {
+        await this.api.addPlaylistSource(plId, { sourceUrl: url });
+        if (input) input.value = '';
+        await this.openPlaylistSourcesModal();
+        await this.openPlaylist(plId, { page: this.state.playlistPage });
+        this.showToast('Đã thêm link nguồn đồng bộ vào playlist.');
+      } catch (err) {
+        this.showToast(`Lỗi thêm nguồn: ${err.message}`);
+      }
+    });
+    document.getElementById('btn-sources-sync-now')?.addEventListener('click', async () => {
+      dlgSources?.close();
+      document.getElementById('btn-detail-sync')?.click();
+    });
   }
 
-  openAddToPlaylistModal(track) {
+  async openPlaylistSourcesModal() {
+    const plId = this.state.selectedPlaylistId;
+    if (!plId) return;
+    const dlg = document.getElementById('dlg-playlist-sources');
+    const listEl = document.getElementById('playlist-sources-list');
+    if (listEl) listEl.innerHTML = '<p class="muted">Đang tải danh sách nguồn...</p>';
+    if (dlg && !dlg.open) dlg.showModal();
+    try {
+      const res = await this.api.getPlaylistSources(plId);
+      const sources = res.sources || [];
+      if (!sources.length) {
+        listEl.innerHTML = '<p class="muted">Playlist này chưa có link nguồn YouTube nào. Bạn có thể dán link playlist vào ô bên dưới để gắn nguồn đồng bộ.</p>';
+      } else {
+        listEl.innerHTML = sources.map((s, idx) => `
+          <div class="source-item">
+            <strong>${idx + 1}. ${escapeHtml(s.source_title || 'Playlist nguồn')}</strong>
+            <div class="muted source-url-text">${escapeHtml(s.source_url)}</div>
+          </div>
+        `).join('');
+      }
+    } catch (err) {
+      if (listEl) listEl.innerHTML = `<p class="muted">Lỗi tải nguồn: ${escapeHtml(err.message)}</p>`;
+    }
+  }
+
+  async openAddToPlaylistModal(track) {
     if (!this.state.playlists.length) {
       this.showToast('Hãy tạo ít nhất 1 playlist trước.');
       return;
     }
     this.state.pendingTrackForPlaylist = track;
     document.getElementById('add-to-pl-track-name').textContent = `${track.title} — ${track.artist}`;
-    document.getElementById('select-add-to-pl').innerHTML = this.state.playlists
-      .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${p.track_count} bài)</option>`).join('');
+    const listEl = document.getElementById('add-to-pl-list');
+    if (listEl) {
+      listEl.innerHTML = '<p class="muted">Đang kiểm tra các playlist đã chứa bài hát này...</p>';
+    }
     document.getElementById('dlg-add-to-playlist').showModal();
+
+    const trackId = track.id || (track.youtube_video_id ? `yt:${track.youtube_video_id}` : '');
+    let containingSet = new Set();
+    if (trackId) {
+      try {
+        const res = await this.api.getTrackPlaylists(trackId);
+        containingSet = new Set(res.playlistIds || []);
+      } catch {
+        // Fallback cleanly if endpoint fails
+      }
+    }
+
+    if (listEl) {
+      listEl.innerHTML = this.state.playlists.map((p) => {
+        const included = containingSet.has(p.id);
+        return `
+          <button
+            type="button"
+            class="add-pl-row ${included ? 'is-included' : ''}"
+            data-add-pl-id="${escapeHtml(p.id)}"
+            data-included="${included ? 'true' : 'false'}"
+            ${included ? 'disabled aria-disabled="true"' : ''}
+          >
+            <span class="add-pl-info">
+              <span class="add-pl-name">${escapeHtml(p.name)}</span>
+              <span class="add-pl-count muted">${p.track_count} bài hát</span>
+            </span>
+            <span class="add-pl-status ${included ? 'badge-included' : 'badge-add'}">
+              ${included ? '✓ Đã có' : '+ Thêm'}
+            </span>
+          </button>
+        `;
+      }).join('');
+    }
   }
 
   async refreshPlaylistsOnly() {
@@ -535,6 +719,9 @@ export class AppController {
         this.state.queue = res.queue;
         this.views.queue.render(this.state.queue);
         this.showToast('Đã thêm bài vào cuối danh sách đang phát.');
+      } else if (action === 'add-to-pl') {
+        const track = this.state.playlistTracks.find((t) => t.id === trackId);
+        if (track) this.openAddToPlaylistModal(track);
       } else if (action === 'remove-from-pl') {
         await this.api.removeTrackFromPlaylist(this.state.selectedPlaylistId, trackId);
         await this.openPlaylist(this.state.selectedPlaylistId, { page: this.state.playlistPage });

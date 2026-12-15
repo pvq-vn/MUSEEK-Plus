@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.museek.app.controller.MuseekController
+import com.museek.app.model.AppUpdateUiState
 import com.museek.app.model.RepeatMode
 import com.museek.app.model.SleepTimerState
 import com.museek.app.model.ThemeMode
@@ -40,8 +41,9 @@ fun MainScreen(controller: MuseekController) {
 
     val playback by controller.playback.collectAsState()
     val sleepTimer by controller.sleepTimer.collectAsState()
-    val queue by controller.queue.collectAsState()
     val themeMode by controller.themeMode.collectAsState()
+    val isAutoSyncing by controller.isAutoSyncing.collectAsState()
+    val updateState by controller.updateState.collectAsState()
     val toastMsg by controller.toastMessage.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -62,7 +64,7 @@ fun MainScreen(controller: MuseekController) {
                             when (selectedTab) {
                                 0 -> "MUSEEK+ • Thư viện"
                                 1 -> "Tìm kiếm"
-                                2 -> "Hàng đợi (${queue.size})"
+                                2 -> "Hàng đợi"
                                 else -> "Tài khoản & Cài đặt"
                             },
                             maxLines = 1,
@@ -70,6 +72,17 @@ fun MainScreen(controller: MuseekController) {
                         )
                     },
                     actions = {
+                        if (isAutoSyncing) {
+                            Box(
+                                modifier = Modifier.padding(end = 4.dp).size(32.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                         IconButton(onClick = { showSleepTimerDialog = true }) {
                             Icon(
                                 Icons.Default.Timer,
@@ -468,6 +481,135 @@ fun MainScreen(controller: MuseekController) {
             }
         )
     }
+
+    if (updateState.showUpdateDialog && updateState.availableUpdate != null) {
+        AppUpdateDialog(
+            state = updateState,
+            onUpdateNow = { controller.startDownloadAndInstallUpdate() },
+            onOpenGitHub = { controller.openUpdateReleasePage() },
+            onDismiss = { controller.dismissUpdateDialog() }
+        )
+    }
+}
+
+@Composable
+private fun AppUpdateDialog(
+    state: AppUpdateUiState,
+    onUpdateNow: () -> Unit,
+    onOpenGitHub: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val info = state.availableUpdate ?: return
+    val sizeText = if (info.apkSizeBytes > 0L) {
+        String.format(java.util.Locale.US, "%.1f MB", info.apkSizeBytes / (1024.0 * 1024.0))
+    } else null
+
+    AlertDialog(
+        onDismissRequest = { if (!state.isDownloading) onDismiss() },
+        icon = { Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+        title = { Text("Có bản cập nhật mới!") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "v${info.currentVersion}  →  v${info.latestVersion}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        if (sizeText != null) {
+                            Text(
+                                sizeText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+
+                if (info.releaseName.isNotBlank()) {
+                    Text(
+                        info.releaseName,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Text(
+                    info.releaseNotes,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (state.isDownloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val pctText = if (state.downloadProgress >= 0f) {
+                            "Đang tải bản cập nhật... ${(state.downloadProgress * 100f).toInt()}%"
+                        } else {
+                            "Đang tải bản cập nhật..."
+                        }
+                        Text(
+                            pctText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (state.downloadProgress >= 0f) {
+                            LinearProgressIndicator(
+                                progress = { state.downloadProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+
+                if (!state.errorMessage.isNullOrBlank()) {
+                    Text(
+                        state.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !state.isDownloading,
+                onClick = onUpdateNow
+            ) {
+                Text(if (state.isDownloading) "Đang tải..." else "Cập nhật ngay", maxLines = 1, softWrap = false)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    enabled = !state.isDownloading,
+                    onClick = onOpenGitHub
+                ) {
+                    Text("GitHub", maxLines = 1, softWrap = false)
+                }
+                TextButton(
+                    enabled = !state.isDownloading,
+                    onClick = onDismiss
+                ) {
+                    Text("Để sau", maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    )
 }
 
 fun formatPlaybackSpeed(speed: Float): String {

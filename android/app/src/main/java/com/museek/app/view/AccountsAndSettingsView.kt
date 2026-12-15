@@ -1,6 +1,11 @@
 package com.museek.app.view
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -10,18 +15,24 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
 import com.museek.app.controller.MuseekController
 import com.museek.app.model.ShuffleMode
@@ -42,9 +53,29 @@ fun AccountsAndSettingsView(controller: MuseekController) {
     val dbStats by controller.dbStats.collectAsState()
     val isBusy by controller.isBusy.collectAsState()
     val syncProgress by controller.syncProgress.collectAsState()
+    val updateState by controller.updateState.collectAsState()
 
     var webLoginPlatform by remember { mutableStateOf<String?>(null) }
     var urlText by remember(backendUrl) { mutableStateOf(backendUrl) }
+
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var ignoringBatteryOpt by remember {
+        mutableStateOf(
+            (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+        )
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                ignoringBatteryOpt = (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.isIgnoringBatteryOptimizations(context.packageName) == true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     if (webLoginPlatform != null) {
         WebViewPlatformLogin(
@@ -255,6 +286,60 @@ fun AccountsAndSettingsView(controller: MuseekController) {
 
                     HorizontalDivider()
 
+                    // Screen-off Background Playback / OEM Battery Optimization Exemption
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.BatteryChargingFull,
+                            contentDescription = null,
+                            tint = if (ignoringBatteryOpt) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Phát nền khi tắt màn hình",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            Text(
+                                if (ignoringBatteryOpt) {
+                                    "Đã bỏ giới hạn pin — chuyển bài liên tục khi tắt màn hình"
+                                } else {
+                                    "Khuyên bật \"Không giới hạn pin\" để máy không ngắt mạng khi tắt màn hình"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (ignoringBatteryOpt) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (!ignoringBatteryOpt) {
+                            FilledTonalButton(
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                onClick = {
+                                    try {
+                                        @SuppressLint("BatteryLife")
+                                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                            data = Uri.parse("package:${context.packageName}")
+                                        }
+                                        context.startActivity(intent)
+                                    } catch (_: Exception) {
+                                        try {
+                                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("Cho phép", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Đồng bộ với Web Server MUSEEK+ (Tùy chọn)", style = MaterialTheme.typography.labelMedium)
                         OutlinedTextField(
@@ -279,6 +364,69 @@ fun AccountsAndSettingsView(controller: MuseekController) {
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 onClick = { controller.syncWithBackend(pull = false) }
                             ) { Text("Đẩy lên Web", maxLines = 1, softWrap = false) }
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    // App Update section inside Settings
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = if (updateState.availableUpdate != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Kiểm tra cập nhật",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            val subText = when {
+                                updateState.isChecking -> "Đang kiểm tra bản mới trên GitHub..."
+                                updateState.availableUpdate != null -> "Phiên bản hiện tại: v${updateState.currentVersion} • Có bản mới v${updateState.availableUpdate!!.latestVersion}"
+                                !updateState.errorMessage.isNullOrBlank() -> updateState.errorMessage!!
+                                !updateState.statusMessage.isNullOrBlank() -> updateState.statusMessage!!
+                                else -> "Phiên bản hiện tại: v${updateState.currentVersion}"
+                            }
+                            Text(
+                                subText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    updateState.availableUpdate != null -> MaterialTheme.colorScheme.primary
+                                    !updateState.errorMessage.isNullOrBlank() -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        if (updateState.availableUpdate != null) {
+                            Button(
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                onClick = { controller.openUpdateDialog() }
+                            ) {
+                                Text("Cập nhật", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                            }
+                        } else {
+                            FilledTonalButton(
+                                enabled = !updateState.isChecking,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                onClick = { controller.checkForUpdates(manual = true) }
+                            ) {
+                                if (updateState.isChecking) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                } else {
+                                    Text("Kiểm tra", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
                         }
                     }
                 }

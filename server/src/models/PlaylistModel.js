@@ -13,13 +13,24 @@ const SORT_COLUMN_MAP = Object.freeze({
   last_played_at: { col: 't.last_played_at', zerosLast: true }
 });
 
+export function canonicalizeSourceUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  const listMatch = trimmed.match(/[?&]list=([A-Za-z0-9_-]+)/);
+  if (listMatch && /youtube\.com|youtu\.be/i.test(trimmed)) {
+    const cleanId = listMatch[1].replace(/^VL/, '').trim();
+    if (cleanId) return `https://www.youtube.com/playlist?list=${cleanId}`;
+  }
+  return trimmed;
+}
+
 function buildOrderBy(sortBy, sortDir) {
   const spec = SORT_COLUMN_MAP[sortBy] || SORT_COLUMN_MAP.position;
   const direction = String(sortDir).toLowerCase() === 'desc' ? 'DESC' : 'ASC';
   if (spec.zerosLast) {
-    return `CASE WHEN ${spec.col} > 0 THEN 0 ELSE 1 END ASC, ${spec.col} ${direction}, pt.position ASC`;
+    return `CASE WHEN ${spec.col} > 0 THEN 0 ELSE 1 END ASC, ${spec.col} ${direction}, pt.position ${direction}, pt.id ${direction}`;
   }
-  return `${spec.col} ${direction}, pt.position ASC`;
+  return `${spec.col} ${direction}, pt.position ${direction}, pt.id ${direction}`;
 }
 
 export class PlaylistModel {
@@ -84,10 +95,15 @@ export class PlaylistModel {
   create({ id, name, description = '', cover_url = null, source_type = 'custom', source_url = null }) {
     const now = Date.now();
     const playlistId = id || `pl_${crypto.randomUUID()}`;
+    const cleanName = String(name || 'Playlist mới').trim();
+    const canonicalUrl = source_url ? canonicalizeSourceUrl(source_url) : null;
     this.db.prepare(`
       INSERT INTO playlists (id, name, description, cover_url, source_type, source_url, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(playlistId, String(name || 'Playlist mới').trim(), String(description || ''), cover_url, source_type, source_url, now, now);
+    `).run(playlistId, cleanName, String(description || ''), cover_url, source_type, canonicalUrl, now, now);
+    if (canonicalUrl) {
+      this.recordMergedSources(playlistId, [{ source_url: canonicalUrl, source_title: cleanName, source_type }]);
+    }
     return this.getById(playlistId);
   }
 
@@ -134,10 +150,45 @@ export class PlaylistModel {
 
   listPlaylistsWithSourceUrl() {
     return this.db.prepare(`
-      SELECT * FROM playlists
-      WHERE source_url IS NOT NULL AND TRIM(source_url) != ''
-      ORDER BY updated_at DESC, created_at DESC
+      SELECT DISTINCT p.*
+      FROM playlists p
+      LEFT JOIN playlist_merged_sources pms ON pms.playlist_id = p.id
+      WHERE (p.source_url IS NOT NULL AND TRIM(p.source_url) != '')
+         OR pms.id IS NOT NULL
+      ORDER BY p.updated_at DESC, p.created_at DESC
     `).all();
+  }
+
+  getPlaylistIdsContainingTrack(trackId) {
+    const id = String(trackId || '').trim();
+    if (!id) return [];
+    let ytId = '';
+    if (id.startsWith('yt:')) ytId = id.slice(3);
+    else if (id.startsWith('youtube:')) ytId = id.slice('youtube:'.length);
+    if (!ytId) {
+      const tRow = this.db.prepare('SELECT youtube_video_id FROM tracks WHERE id = ?').get(id);
+      ytId = String(tRow?.youtube_video_id || '').trim();
+    }
+    if (ytId) {
+      return this.db.prepare(`
+        SELECT DISTINCT pt.playlist_id
+        FROM playlist_tracks pt
+        LEFT JOIN tracks t ON t.id = pt.track_id
+        WHERE pt.track_id = ? OR t.youtube_video_id = ?
+      `).all(id, ytId).map((r) => r.playlist_id);
+    }
+    return this.db.prepare('SELECT playlist_id FROM playlist_tracks WHERE track_id = ?')
+      .all(id)
+      .map((r) => r.playlist_id);
+  }
+
+  removeSyncSource(playlistId, sourceUrl) {
+    const raw = String(sourceUrl || '').trim();
+    const canonical = canonicalizeSourceUrl(raw);
+    this.db.prepare('DELETE FROM playlist_merged_sources WHERE playlist_id = ? AND (source_url = ? OR source_url = ?)')
+      .run(playlistId, raw, canonical);
+    this.db.prepare('UPDATE playlists SET source_url = NULL WHERE id = ? AND (source_url = ? OR source_url = ?)')
+      .run(playlistId, raw, canonical);
   }
 
   getExcludedTrackIds(playlistId) {
@@ -153,8 +204,13 @@ export class PlaylistModel {
 
     const baseTime = addedAt ?? Date.now();
     return runInTransaction(this.db, () => {
-      const maxRow = this.db.prepare('SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_tracks WHERE playlist_id = ?').get(playlistId);
+      const maxRow = this.db.prepare(`
+        SELECT COALESCE(MAX(position), -1) AS max_pos, COALESCE(MAX(added_at), 0) AS max_added_at
+        FROM playlist_tracks
+        WHERE playlist_id = ?
+      `).get(playlistId);
       let nextPos = (maxRow?.max_pos ?? -1) + 1;
+      let nextAddedAt = Math.max(baseTime, (maxRow?.max_added_at ?? 0) + 1);
       const insertStmt = this.db.prepare(`
         INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at)
         VALUES (?, ?, ?, ?)
@@ -168,13 +224,16 @@ export class PlaylistModel {
         if (clearExclusionStmt) {
           clearExclusionStmt.run(playlistId, eligible[i]);
         }
-        const res = insertStmt.run(playlistId, eligible[i], nextPos, baseTime + i);
+        const res = insertStmt.run(playlistId, eligible[i], nextPos, nextAddedAt);
         if (res.changes > 0) {
           nextPos++;
+          nextAddedAt++;
           inserted++;
         }
       }
-      this.db.prepare('UPDATE playlists SET updated_at = ? WHERE id = ?').run(Date.now(), playlistId);
+      if (inserted > 0) {
+        this.db.prepare('UPDATE playlists SET updated_at = ? WHERE id = ?').run(Date.now(), playlistId);
+      }
       return inserted;
     });
   }
@@ -331,16 +390,28 @@ export class PlaylistModel {
 
   recordMergedSources(destId, sources) {
     if (!Array.isArray(sources) || sources.length === 0) return;
+    const existingKeys = new Set(
+      this.getMergedSources(destId).map((s) => {
+        const u = canonicalizeSourceUrl(s.source_url);
+        const m = u.match(/[?&]list=([A-Za-z0-9_-]+)/);
+        return m ? `yt:list:${m[1].replace(/^VL/, '')}` : u;
+      })
+    );
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO playlist_merged_sources (playlist_id, source_url, source_title, source_type, added_at)
       VALUES (?, ?, ?, ?, ?)
     `);
     const now = Date.now();
+    let offset = 0;
     for (let i = 0; i < sources.length; i++) {
       const s = sources[i];
-      const url = String(s?.source_url || '').trim();
+      const url = canonicalizeSourceUrl(s?.source_url || '');
       if (!url) continue;
-      stmt.run(destId, url, String(s?.source_title || ''), String(s?.source_type || 'youtube'), now + i);
+      const m = url.match(/[?&]list=([A-Za-z0-9_-]+)/);
+      const dedupeKey = m ? `yt:list:${m[1].replace(/^VL/, '')}` : url;
+      if (existingKeys.has(dedupeKey)) continue;
+      existingKeys.add(dedupeKey);
+      stmt.run(destId, url, String(s?.source_title || ''), String(s?.source_type || 'youtube'), now + offset++);
     }
   }
 

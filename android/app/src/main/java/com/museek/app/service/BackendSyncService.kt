@@ -87,6 +87,27 @@ class BackendSyncService(
             }
         }
 
+        val msArr = json.optJSONArray("playlistMergedSources")
+        if (msArr != null) {
+            val byPl = mutableMapOf<String, MutableList<com.museek.app.model.MergedPlaylistSource>>()
+            for (i in 0 until msArr.length()) {
+                val o = msArr.optJSONObject(i) ?: continue
+                val pid = o.optString("playlist_id", "")
+                val url = o.optString("source_url", "")
+                if (pid.isBlank() || url.isBlank()) continue
+                byPl.getOrPut(pid) { mutableListOf() }.add(
+                    com.museek.app.model.MergedPlaylistSource(
+                        sourceUrl = url,
+                        sourceTitle = o.optString("source_title", ""),
+                        sourceType = o.optString("source_type", "youtube")
+                    )
+                )
+            }
+            for ((pid, srcs) in byPl) {
+                db.recordMergedSources(pid, srcs)
+            }
+        }
+
         val ytCookie = json.optString("youtubeCookie", "")
         if (ytCookie.isNotBlank() && ytCookie != "null") {
             db.saveAccount("youtube", json.optString("youtubeDisplayName", "YouTube Synced"), null, ytCookie, null)

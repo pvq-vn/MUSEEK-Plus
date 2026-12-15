@@ -93,12 +93,22 @@ data class SleepTimerState(
     val endOfTrack: Boolean = false
 )
 
+enum class QueueTier(val dbValue: Int) {
+    USER(0),
+    SYSTEM(1);
+
+    companion object {
+        fun fromDb(value: Int): QueueTier = if (value == 0) USER else SYSTEM
+    }
+}
+
 data class QueueItem(
     val queueId: Long,
     val queuePosition: Int,
     val sourcePlaylistId: String? = null,
     val isCurrent: Boolean = false,
-    val track: Track
+    val track: Track,
+    val tier: QueueTier = QueueTier.SYSTEM
 )
 
 data class PlayHistoryEntry(
@@ -213,4 +223,28 @@ data class DatabaseStats(
     val playlistCount: Int = 0,
     val trackCount: Int = 0,
     val totalPlays: Long = 0L
+)
+
+data class AppUpdateInfo(
+    val latestVersion: String,
+    val currentVersion: String,
+    val releaseName: String,
+    val releaseNotes: String,
+    val releasePageUrl: String,
+    val apkDownloadUrl: String? = null,
+    val apkFileName: String? = null,
+    val apkSizeBytes: Long = 0L,
+    val publishedAt: String? = null
+)
+
+data class AppUpdateUiState(
+    val currentVersion: String = "1.1.0",
+    val isChecking: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val availableUpdate: AppUpdateInfo? = null,
+    val showUpdateDialog: Boolean = false,
+    val lastCheckedAtMs: Long = 0L,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null
 )

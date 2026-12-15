@@ -178,6 +178,7 @@ export class PlaylistView {
                 <button type="button" class="btn btn-sm btn-primary" data-action="play-track" data-track-id="${escapeHtml(t.id)}" title="Phát ngay">▶</button>
                 <button type="button" class="btn btn-sm btn-secondary" data-action="play-next" data-track-id="${escapeHtml(t.id)}" title="Phát ngay sau bài đang phát">+Kế</button>
                 <button type="button" class="btn btn-sm btn-secondary" data-action="add-end" data-track-id="${escapeHtml(t.id)}" title="Thêm vào cuối hàng đợi">+Cuối</button>
+                <button type="button" class="btn btn-sm btn-secondary" data-action="add-to-pl" data-track-id="${escapeHtml(t.id)}" title="Thêm vào Playlist khác">+PL</button>
                 <button type="button" class="btn btn-sm btn-ghost" data-action="remove-from-pl" data-track-id="${escapeHtml(t.id)}" title="Xóa khỏi playlist">✕</button>
               </div>
             </td>

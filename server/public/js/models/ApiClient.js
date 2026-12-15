@@ -42,6 +42,15 @@ export class ApiClient {
   syncPlaylist(id, payload = { progressive: true }) {
     return this.request(`/api/playlists/${encodeURIComponent(id)}/sync`, { method: 'POST', body: JSON.stringify(payload) });
   }
+  syncAllPlaylists(force = false) {
+    return this.request('/api/playlists/sync-all', { method: 'POST', body: JSON.stringify({ force }) });
+  }
+  getPlaylistSources(id) {
+    return this.request(`/api/playlists/${encodeURIComponent(id)}/sources`);
+  }
+  addPlaylistSource(id, payload) {
+    return this.request(`/api/playlists/${encodeURIComponent(id)}/sources`, { method: 'POST', body: JSON.stringify(payload) });
+  }
   enrichPlaylistMetadata(id, limit = 40) {
     return this.request(`/api/playlists/${encodeURIComponent(id)}/enrich-metadata`, { method: 'POST', body: JSON.stringify({ limit }) });
   }
@@ -115,6 +124,9 @@ export class ApiClient {
 
   resolveTrack(trackId) {
     return this.request(`/api/tracks/${encodeURIComponent(trackId)}/resolve`);
+  }
+  getTrackPlaylists(trackId) {
+    return this.request(`/api/tracks/${encodeURIComponent(trackId)}/playlists`);
   }
   getVideoQualities(videoId) {
     return this.request(`/api/stream/${encodeURIComponent(videoId)}/qualities`);

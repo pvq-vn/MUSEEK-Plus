@@ -44,6 +44,8 @@ fun LibraryView(controller: MuseekController) {
     var showCreateDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
     var showMergeDialog by remember { mutableStateOf(false) }
+    var showSyncSourcesDialog by remember { mutableStateOf(false) }
+    var pendingTrackForPlaylist by remember { mutableStateOf<Track?>(null) }
     var mergePreselectedIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var mergeTargetCurrentId by remember { mutableStateOf<String?>(null) }
 
@@ -352,6 +354,17 @@ fun LibraryView(controller: MuseekController) {
                             )
                         }
                         DropdownMenuItem(
+                            text = {
+                                val srcCnt = pl.mergedSourceCount.coerceAtLeast(if (!pl.sourceUrl.isNullOrBlank()) 1 else 0)
+                                Text("Quản lý nguồn đồng bộ ($srcCnt)")
+                            },
+                            leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) },
+                            onClick = {
+                                headerMenuExpanded = false
+                                showSyncSourcesDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
                             text = { Text("Xóa playlist này", color = MaterialTheme.colorScheme.error) },
                             leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
                             onClick = {
@@ -460,6 +473,7 @@ fun LibraryView(controller: MuseekController) {
                         onPlay = { controller.playNow(t, pl.id) },
                         onPlayNext = { controller.playNext(t, pl.id) },
                         onAddToEnd = { controller.addToEnd(t, pl.id) },
+                        onAddToPlaylist = { pendingTrackForPlaylist = t },
                         onRemove = { controller.removeTrackFromPlaylist(pl.id, t.id) }
                     )
                 }
@@ -538,6 +552,23 @@ fun LibraryView(controller: MuseekController) {
             }
         )
     }
+
+    if (showSyncSourcesDialog && selectedPlaylist != null) {
+        SyncSourcesDialog(
+            controller = controller,
+            playlist = selectedPlaylist!!,
+            onDismiss = { showSyncSourcesDialog = false }
+        )
+    }
+
+    pendingTrackForPlaylist?.let { track ->
+        SaveToPlaylistDialog(
+            controller = controller,
+            track = track,
+            playlists = playlists,
+            onDismiss = { pendingTrackForPlaylist = null }
+        )
+    }
 }
 
 @Composable
@@ -574,6 +605,9 @@ fun TrackRowItem(
                 )
                 val metaItems = buildList {
                     add("${track.userPlayCount} lượt nghe")
+                    if (highlightSort == SortField.ADDED_AT && track.playlistAddedAt > 0L) {
+                        add("Thêm ${formatAddedTimestamp(track.playlistAddedAt)}")
+                    }
                     if (track.viewCount > 0) add("${formatCompactCount(track.viewCount)} xem")
                     val pubLbl = formatPublishedLabel(track.publishedAt, track.publishedTs)
                     if (pubLbl.isNotBlank()) add(pubLbl)
@@ -581,7 +615,7 @@ fun TrackRowItem(
                 Text(
                     metaItems.joinToString(" • "),
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (highlightSort == SortField.VIEW_COUNT || highlightSort == SortField.PUBLISHED_TS || highlightSort == SortField.USER_PLAY_COUNT) {
+                    color = if (highlightSort == SortField.VIEW_COUNT || highlightSort == SortField.PUBLISHED_TS || highlightSort == SortField.USER_PLAY_COUNT || highlightSort == SortField.ADDED_AT) {
                         MaterialTheme.colorScheme.primary
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -793,6 +827,245 @@ fun formatCompactCount(count: Long): String = when {
     count >= 1_000_000L -> "%.1f Tr".format(count / 1_000_000.0)
     count >= 1_000L -> "%.1f N".format(count / 1_000.0)
     else -> count.toString()
+}
+
+fun formatAddedTimestamp(epochMs: Long): String {
+    if (epochMs <= 0L) return ""
+    return try {
+        val ms = if (epochMs < 1_000_000_000_000L) epochMs * 1000L else epochMs
+        DateTimeFormatter.ofPattern("dd/MM HH:mm").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(ms))
+    } catch (_: Exception) {
+        ""
+    }
+}
+
+/**
+ * Reusable Save-to-Playlist dialog that visually distinguishes playlists already containing [track]
+ * (checkmark + "Đã có" badge, non-clickable to prevent duplicate insertion).
+ */
+@Composable
+fun SaveToPlaylistDialog(
+    controller: MuseekController,
+    track: Track,
+    playlists: List<Playlist>,
+    onDismiss: () -> Unit
+) {
+    var containingIds by remember(track.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var loaded by remember(track.id) { mutableStateOf(false) }
+
+    LaunchedEffect(track.id) {
+        containingIds = controller.getPlaylistIdsContainingTrack(track.id)
+        loaded = true
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Thêm vào Playlist") },
+        text = {
+            if (playlists.isEmpty()) {
+                Text("Hãy tạo ít nhất 1 playlist trong tab Thư viện trước.")
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        track.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (!loaded) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    LazyColumn(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(playlists, key = { it.id }) { pl ->
+                            val alreadyIn = containingIds.contains(pl.id)
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = if (alreadyIn) {
+                                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !alreadyIn) {
+                                        containingIds = containingIds + pl.id
+                                        controller.addTrackToSavedPlaylist(pl.id, track)
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (alreadyIn) Icons.Default.CheckCircle else Icons.Default.AddCircleOutline,
+                                        contentDescription = if (alreadyIn) "Đã có trong playlist" else "Thêm vào playlist",
+                                        tint = if (alreadyIn) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            pl.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (alreadyIn) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${pl.trackCount} bài",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (alreadyIn) {
+                                        Surface(
+                                            shape = MaterialTheme.shapes.extraSmall,
+                                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)
+                                        ) {
+                                            Text(
+                                                "Đã có",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Đóng") } }
+    )
+}
+
+/**
+ * Dialog to inspect all remote sync sources attached to a playlist (including merged sources A, B, C),
+ * add an extra source URL directly, remove a source, or force an immediate sync.
+ */
+@Composable
+private fun SyncSourcesDialog(
+    controller: MuseekController,
+    playlist: Playlist,
+    onDismiss: () -> Unit
+) {
+    var sources by remember(playlist.id) { mutableStateOf<List<MergedPlaylistSource>>(emptyList()) }
+    var newSourceUrl by remember { mutableStateOf("") }
+    var refreshNonce by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(playlist.id, refreshNonce) {
+        sources = controller.getSyncSourcesForPlaylist(playlist.id)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Link, contentDescription = null) },
+        title = { Text("Nguồn đồng bộ (${sources.size})") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Khi đồng bộ \"${playlist.name}\", hệ thống sẽ tự động kéo bài hát mới từ toàn bộ danh sách nguồn bên dưới (kể cả khi playlist gốc đã bị xóa ngoài thư viện).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (sources.isEmpty()) {
+                    Text("Chưa có link nguồn nào gắn vào playlist này.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(sources, key = { it.sourceUrl }) { src ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            src.sourceTitle.ifBlank { src.sourceType.uppercase() },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            src.sourceUrl,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            controller.removeSyncSourceFromPlaylist(playlist.id, src.sourceUrl)
+                                            refreshNonce++
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "Gỡ nguồn", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = newSourceUrl,
+                        onValueChange = { newSourceUrl = it },
+                        placeholder = { Text("Dán thêm link playlist YouTube...", maxLines = 1) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        enabled = newSourceUrl.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        onClick = {
+                            val u = newSourceUrl.trim()
+                            newSourceUrl = ""
+                            controller.addSyncSourceToPlaylist(playlist.id, u)
+                            refreshNonce++
+                        }
+                    ) { Text("Thêm", maxLines = 1, softWrap = false) }
+                }
+            }
+        },
+        confirmButton = {
+            if (sources.isNotEmpty()) {
+                Button(onClick = {
+                    onDismiss()
+                    controller.resyncPlaylist(playlist)
+                }) { Text("Đồng bộ ngay") }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Đóng") }
+        }
+    )
 }
 
 fun formatPublishedLabel(publishedAt: String?, publishedTs: Long): String {
