@@ -1922,6 +1922,29 @@ class MuseekController(context: Context) {
         }
     }
 
+    /**
+     * Used when user directly taps a track inside QueueView: promotes the tapped track right BEFORE
+     * the currently playing track (pushing current track A down to upcoming[0] and preserving relative order),
+     * then starts playing immediately with updated ExoPlayer lookahead.
+     */
+    fun promoteAndPlayQueueItem(item: QueueItem) {
+        if (item.isCurrent) {
+            selectQueueItem(item)
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val promoted = db.promoteExistingQueueItemToPlayNow(item.queueId) ?: item
+            val linkedPlId = db.getSystemQueuePlaylistId()
+            val q = db.getQueue()
+            withContext(Dispatchers.Main) {
+                if (promoted.tier == QueueTier.USER) invalidatePreShuffle()
+                applyQueueLists(q, linkedPlaylistId = linkedPlId)
+                maybeTriggerPreShuffleForCurrentUserTrack()
+                playTrackInternal(promoted.track)
+            }
+        }
+    }
+
     fun selectQueueItem(item: QueueItem) {
         scope.launch(Dispatchers.IO) {
             db.setCurrentQueueId(item.queueId)

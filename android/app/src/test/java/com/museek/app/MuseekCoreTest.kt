@@ -5,6 +5,7 @@ import com.museek.app.service.AppUpdateService
 import com.museek.app.service.StreamHeaderRegistry
 import com.museek.app.service.YouTubeHistoryTracker
 import com.museek.app.service.YouTubeInnerTubeClient
+import com.museek.app.view.CollapsibleHeaderScrollLogic
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
@@ -493,5 +494,80 @@ class MuseekCoreTest {
         // Draft release -> ignored
         val draftJson = JSONObject(releaseJson.toString()).put("draft", true)
         assertNull(AppUpdateService.parseReleaseIfNewer(draftJson, "1.0.0"))
+    }
+
+    @Test
+    fun playNowReorderPushesCurrentToNextAndPreservesIntentionalDuplicates() {
+        fun mkTrack(id: String) = Track(id = "yt:$id", sourceId = id, title = "Song $id", artist = "A")
+        val a = QueueItem(1L, 0, "pl1", isCurrent = true, track = mkTrack("A"), tier = QueueTier.SYSTEM)
+        val b = QueueItem(2L, 1, "pl1", isCurrent = false, track = mkTrack("B"), tier = QueueTier.SYSTEM)
+        val c1 = QueueItem(3L, 2, "pl1", isCurrent = false, track = mkTrack("C"), tier = QueueTier.SYSTEM)
+        val d = QueueItem(4L, 3, "pl1", isCurrent = false, track = mkTrack("D"), tier = QueueTier.SYSTEM)
+        val e = QueueItem(5L, 4, "pl1", isCurrent = false, track = mkTrack("E"), tier = QueueTier.SYSTEM)
+        val base = listOf(a, b, c1, d, e)
+
+        // Case 1: Select track X NOT in queue -> plays X, upcoming becomes [A, B, C, D, E]
+        val case1 = TwoTierQueuePlanner.reorderForPlayNow(base, mkTrack("X"), newQueueIdFallback = 99L)
+        assertEquals(listOf("yt:X", "yt:A", "yt:B", "yt:C", "yt:D", "yt:E"), case1.map { it.track.id })
+        assertEquals("yt:X", case1.first { it.isCurrent }.track.id)
+
+        // Case 2: Select track C ALREADY in queue -> plays C, upcoming becomes [A, B, D, E] (no old copy of C left in middle)
+        val case2 = TwoTierQueuePlanner.reorderForPlayNow(base, mkTrack("C"))
+        assertEquals(listOf("yt:C", "yt:A", "yt:B", "yt:D", "yt:E"), case2.map { it.track.id })
+        assertEquals(3L, case2.first { it.isCurrent }.queueId)
+
+        // Case 3: Track exists BEFORE current (previously played): [P0, P1, A(cur), B, D] -> select P0 -> [P1, P0(cur), A, B, D]
+        val p0 = QueueItem(10L, 0, "pl1", isCurrent = false, track = mkTrack("P0"), tier = QueueTier.SYSTEM)
+        val p1 = QueueItem(11L, 1, "pl1", isCurrent = false, track = mkTrack("P1"), tier = QueueTier.SYSTEM)
+        val withPrev = listOf(p0, p1, a.copy(queuePosition = 2), b.copy(queuePosition = 3), d.copy(queuePosition = 4))
+        val case3 = TwoTierQueuePlanner.reorderForPlayNow(withPrev, mkTrack("P0"))
+        assertEquals(listOf("yt:P1", "yt:P0", "yt:A", "yt:B", "yt:D"), case3.map { it.track.id })
+        assertEquals(1, case3.indexOfFirst { it.isCurrent })
+        assertEquals("yt:A", case3[2].track.id)
+
+        // Case 4: Intentional duplicate at end [A(cur), B, C1, D, E, C2] -> playing C lifts C1 only and keeps C2 intact!
+        val c2 = QueueItem(6L, 5, "pl1", isCurrent = false, track = mkTrack("C"), tier = QueueTier.SYSTEM)
+        val withDup = base + c2
+        val case4 = TwoTierQueuePlanner.reorderForPlayNow(withDup, mkTrack("C"))
+        assertEquals(listOf("yt:C", "yt:A", "yt:B", "yt:D", "yt:E", "yt:C"), case4.map { it.track.id })
+        assertEquals(3L, case4[0].queueId)
+        assertEquals(6L, case4[5].queueId)
+    }
+
+    @Test
+    fun collapsibleHeaderScrollLogicEnforcesRevealThresholdAndTopUnlock() {
+        val logic = CollapsibleHeaderScrollLogic(revealThresholdPx = 300f)
+        logic.headerHeightPx = 400f
+
+        // 1. Swipe UP (scrolling down list) collapses smoothly 1:1 to -400f
+        assertEquals(-180f, logic.onPreScrollY(-180f, canCollapse = true, isAtTopOfList = false), 0.01f)
+        assertEquals(-180f, logic.offsetPx, 0.01f)
+        assertEquals(-220f, logic.onPreScrollY(-300f, canCollapse = true, isAtTopOfList = false), 0.01f)
+        assertEquals(-400f, logic.offsetPx, 0.01f)
+
+        // 2. Light reverse upward scrolls below 300px threshold MUST NOT pop the header out
+        assertEquals(0f, logic.onPreScrollY(+100f, canCollapse = true, isAtTopOfList = false), 0.01f)
+        assertEquals(-400f, logic.offsetPx, 0.01f)
+        assertEquals(0f, logic.onPreScrollY(+150f, canCollapse = true, isAtTopOfList = false), 0.01f)
+        assertEquals(-400f, logic.offsetPx, 0.01f)
+
+        // 3. Brief downward scroll resets accumulated reveal distance to 0
+        assertEquals(0f, logic.onPreScrollY(-30f, canCollapse = true, isAtTopOfList = false), 0.01f)
+        assertEquals(0f, logic.accumulatedRevealPx, 0.01f)
+
+        // 4. Deliberate continuous upward scroll exceeding 300px unlocks smoothly with only the overflow (+50px)
+        assertEquals(0f, logic.onPreScrollY(+200f, canCollapse = true, isAtTopOfList = false), 0.01f)
+        assertEquals(-400f, logic.offsetPx, 0.01f)
+        assertEquals(+50f, logic.onPreScrollY(+150f, canCollapse = true, isAtTopOfList = false), 0.01f)
+        assertEquals(-350f, logic.offsetPx, 0.01f)
+        // Subsequent upward scroll continues gliding header smoothly to 0f
+        assertEquals(+350f, logic.onPreScrollY(+400f, canCollapse = true, isAtTopOfList = false), 0.01f)
+        assertEquals(0f, logic.offsetPx, 0.01f)
+
+        // 5. Collapse again, then reaching very top of list (isAtTopOfList = true) unlocks immediately
+        logic.onPreScrollY(-400f, canCollapse = true, isAtTopOfList = false)
+        assertEquals(-400f, logic.offsetPx, 0.01f)
+        assertEquals(+80f, logic.onPreScrollY(+80f, canCollapse = false, isAtTopOfList = true), 0.01f)
+        assertEquals(-320f, logic.offsetPx, 0.01f)
     }
 }

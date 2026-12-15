@@ -239,7 +239,7 @@ fun QueueView(
                             tierSize = userQueue.size,
                             isCurrent = false,
                             isPlayed = false,
-                            onSelect = { controller.selectQueueItem(item) },
+                            onSelect = { controller.promoteAndPlayQueueItem(item) },
                             onMoveUp = { if (idx > 0) controller.moveQueueItemInTier(QueueTier.USER, idx, idx - 1) },
                             onMoveDown = { if (idx in 0 until userQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.USER, idx, idx + 1) },
                             onRemove = { controller.removeQueueItem(item.queueId) }
@@ -254,7 +254,7 @@ fun QueueView(
                             tierSize = userQueue.size,
                             isCurrent = false,
                             isPlayed = true,
-                            onSelect = { controller.selectQueueItem(item) },
+                            onSelect = { controller.promoteAndPlayQueueItem(item) },
                             onMoveUp = { if (idx > 0) controller.moveQueueItemInTier(QueueTier.USER, idx, idx - 1) },
                             onMoveDown = { if (idx in 0 until userQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.USER, idx, idx + 1) },
                             onRemove = { controller.removeQueueItem(item.queueId) }
@@ -360,7 +360,7 @@ fun QueueView(
                                 tierSize = systemQueue.size,
                                 isCurrent = false,
                                 isPlayed = false,
-                                onSelect = { controller.selectQueueItem(item) },
+                                onSelect = { controller.promoteAndPlayQueueItem(item) },
                                 onMoveUp = { if (actualIdx > 0) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx - 1) },
                                 onMoveDown = { if (actualIdx in 0 until systemQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx + 1) },
                                 onRemove = { controller.removeQueueItem(item.queueId) }
@@ -386,7 +386,7 @@ fun QueueView(
                                 tierSize = systemQueue.size,
                                 isCurrent = false,
                                 isPlayed = true,
-                                onSelect = { controller.selectQueueItem(item) },
+                                onSelect = { controller.promoteAndPlayQueueItem(item) },
                                 onMoveUp = { if (actualIdx > 0) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx - 1) },
                                 onMoveDown = { if (actualIdx in 0 until systemQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx + 1) },
                                 onRemove = { controller.removeQueueItem(item.queueId) }

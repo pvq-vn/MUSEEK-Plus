@@ -21,6 +21,89 @@ data class PlannedUpcomingEntry(
 object TwoTierQueuePlanner {
 
     /**
+     * Pure specification of "Play Now" queue reordering within an active tier:
+     * - Immediately plays [targetTrack] while pushing the previously playing track (A)
+     *   to position curIdx + 1 (the very first upcoming slot), preserving relative order of all other tracks.
+     * - Case 1 ([targetTrack] not in tier): [..., A(cur), B, C, D] -> [..., X(cur), A, B, C, D].
+     * - Case 2 ([targetTrack] already in tier, e.g. C): lifts ONE matching entry (nearest upcoming first,
+     *   or exact [specificQueueId] when provided) to right before A -> [..., C(cur), A, B, D].
+     *   Any other intentional duplicate copies of C remain intact.
+     */
+    fun reorderForPlayNow(
+        tierItems: List<QueueItem>,
+        targetTrack: Track,
+        specificQueueId: Long? = null,
+        newQueueIdFallback: Long = -1L,
+        sourcePlaylistId: String? = null,
+        tier: QueueTier = QueueTier.SYSTEM
+    ): List<QueueItem> {
+        if (tierItems.isEmpty()) {
+            return listOf(
+                QueueItem(
+                    queueId = specificQueueId ?: newQueueIdFallback,
+                    queuePosition = 0,
+                    sourcePlaylistId = sourcePlaylistId,
+                    isCurrent = true,
+                    track = targetTrack,
+                    tier = tier
+                )
+            )
+        }
+        val curIdx = tierItems.indexOfFirst { it.isCurrent }
+        if (curIdx < 0) {
+            val existingIdx = if (specificQueueId != null) {
+                tierItems.indexOfFirst { it.queueId == specificQueueId }
+            } else {
+                tierItems.indexOfFirst { it.track.id == targetTrack.id }
+            }
+            val list = tierItems.toMutableList()
+            val promoted = if (existingIdx >= 0) {
+                list.removeAt(existingIdx).copy(isCurrent = true)
+            } else {
+                QueueItem(newQueueIdFallback, 0, sourcePlaylistId, true, targetTrack, tier)
+            }
+            list.add(0, promoted)
+            return list.mapIndexed { idx, it -> it.copy(queuePosition = idx, isCurrent = idx == 0) }
+        }
+
+        val currentItem = tierItems[curIdx]
+        if (currentItem.track.id == targetTrack.id && (specificQueueId == null || specificQueueId == currentItem.queueId)) {
+            return tierItems
+        }
+
+        val existingIdx = if (specificQueueId != null) {
+            tierItems.indexOfFirst { it.queueId == specificQueueId }
+        } else {
+            // Prefer the nearest upcoming copy after curIdx; fallback to most recent copy before curIdx
+            (curIdx + 1 until tierItems.size).firstOrNull { tierItems[it].track.id == targetTrack.id }
+                ?: (curIdx - 1 downTo 0).firstOrNull { tierItems[it].track.id == targetTrack.id }
+                ?: -1
+        }
+
+        val list = tierItems.toMutableList()
+        val insertIdx: Int
+        val promotedItem: QueueItem
+        if (existingIdx >= 0) {
+            promotedItem = list.removeAt(existingIdx)
+            insertIdx = if (existingIdx < curIdx) curIdx - 1 else curIdx
+        } else {
+            promotedItem = QueueItem(
+                queueId = newQueueIdFallback,
+                queuePosition = curIdx,
+                sourcePlaylistId = sourcePlaylistId,
+                isCurrent = true,
+                track = targetTrack,
+                tier = tier
+            )
+            insertIdx = curIdx
+        }
+        list.add(insertIdx, promotedItem)
+        return list.mapIndexed { idx, it ->
+            it.copy(queuePosition = idx, isCurrent = idx == insertIdx)
+        }
+    }
+
+    /**
      * Returns the last item of [userQueue] if and only if we should start background pre-shuffling
      * [systemQueue] right now (i.e. playback just entered the last track of User Queue, User Queue
      * Repeat is OFF, and System Queue has tracks waiting).

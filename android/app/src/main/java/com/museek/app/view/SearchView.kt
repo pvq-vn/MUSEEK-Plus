@@ -1,7 +1,5 @@
 package com.museek.app.view
 
-import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -23,27 +21,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.museek.app.controller.MuseekController
 import com.museek.app.model.*
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 @Composable
 fun SearchView(controller: MuseekController) {
@@ -84,82 +72,13 @@ fun SearchView(controller: MuseekController) {
         else -> chartTrackListState
     }
 
-    var collapsibleHeaderHeightPx by remember { mutableIntStateOf(0) }
-    var headerOffsetPx by remember { mutableFloatStateOf(0f) }
-    val collapsedFraction = if (collapsibleHeaderHeightPx > 0) {
-        (-headerOffsetPx / collapsibleHeaderHeightPx.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-    val headerAnimScope = rememberCoroutineScope()
-    var snapJob by remember { mutableStateOf<Job?>(null) }
+    val headerController = rememberCollapsibleHeaderController(
+        listState = activeListState,
+        revealThreshold = DEFAULT_HEADER_REVEAL_THRESHOLD_DP
+    )
 
     LaunchedEffect(showingSearchResults, activeChartTabId, chartCountryCode) {
-        snapJob?.cancel()
-        headerOffsetPx = 0f
-    }
-
-    val nestedScrollConnection = remember(activeListState) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                val maxCollapse = collapsibleHeaderHeightPx.toFloat()
-                if (maxCollapse <= 0f) return Offset.Zero
-                val deltaY = available.y
-                if (deltaY == 0f) return Offset.Zero
-
-                if (snapJob?.isActive == true) {
-                    snapJob?.cancel()
-                }
-
-                return if (deltaY < 0f) {
-                    // Swipe UP (scrolling down the list): smoothly collapse secondary header, pinning only Search Bar
-                    val canCollapse = activeListState.canScrollForward ||
-                        activeListState.firstVisibleItemIndex > 0 ||
-                        activeListState.firstVisibleItemScrollOffset > 0 ||
-                        headerOffsetPx < 0f
-                    if (!canCollapse || headerOffsetPx <= -maxCollapse) {
-                        Offset.Zero
-                    } else {
-                        val old = headerOffsetPx
-                        val next = (old + deltaY).coerceIn(-maxCollapse, 0f)
-                        headerOffsetPx = next
-                        Offset(0f, next - old)
-                    }
-                } else {
-                    // Swipe DOWN (scrolling up): smoothly reveal secondary header back into view
-                    if (headerOffsetPx >= 0f) {
-                        Offset.Zero
-                    } else {
-                        val old = headerOffsetPx
-                        val next = (old + deltaY).coerceIn(-maxCollapse, 0f)
-                        headerOffsetPx = next
-                        Offset(0f, next - old)
-                    }
-                }
-            }
-
-            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                val maxCollapse = collapsibleHeaderHeightPx.toFloat()
-                if (maxCollapse > 0f && headerOffsetPx < 0f && headerOffsetPx > -maxCollapse) {
-                    val target = when {
-                        consumed.y < -150f -> -maxCollapse
-                        consumed.y > 150f -> 0f
-                        headerOffsetPx < -maxCollapse * 0.5f -> -maxCollapse
-                        else -> 0f
-                    }
-                    snapJob?.cancel()
-                    val start = headerOffsetPx
-                    snapJob = headerAnimScope.launch {
-                        animate(
-                            initialValue = start,
-                            targetValue = target,
-                            animationSpec = tween(durationMillis = 180)
-                        ) { value, _ ->
-                            headerOffsetPx = value
-                        }
-                    }
-                }
-                return Velocity.Zero
-            }
-        }
+        headerController.reset()
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -209,26 +128,10 @@ fun SearchView(controller: MuseekController) {
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .nestedScroll(nestedScrollConnection)
+                .nestedScroll(headerController.nestedScrollConnection)
         ) {
-            // Smoothly Collapsible Secondary Header (exact original UI/layout/style preserved)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clipToBounds()
-                    .layout { measurable, constraints ->
-                        val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
-                        val fullH = placeable.height
-                        if (fullH > 0 && fullH != collapsibleHeaderHeightPx) {
-                            collapsibleHeaderHeightPx = fullH
-                        }
-                        val clampedOffset = headerOffsetPx.coerceIn(-fullH.toFloat(), 0f)
-                        val visibleHeight = (fullH + clampedOffset).roundToInt().coerceIn(0, fullH)
-                        layout(placeable.width, visibleHeight) {
-                            placeable.placeRelative(0, clampedOffset.roundToInt())
-                        }
-                    }
-            ) {
+            // Smoothly Collapsible Secondary Header with deliberate reveal threshold (exact original UI/layout/style preserved)
+            CollapsibleHeaderBox(controller = headerController) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -426,7 +329,7 @@ fun SearchView(controller: MuseekController) {
                     state = searchListState,
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(top = (collapsedFraction * 6f).dp, bottom = 12.dp)
+                    contentPadding = PaddingValues(top = (headerController.collapsedFraction * 6f).dp, bottom = 12.dp)
                 ) {
                     items(results, key = { it.id }) { t ->
                         TrackRowItem(
@@ -465,7 +368,7 @@ fun SearchView(controller: MuseekController) {
                         state = artistListState,
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
-                        contentPadding = PaddingValues(top = (collapsedFraction * 6f).dp, bottom = 14.dp)
+                        contentPadding = PaddingValues(top = (headerController.collapsedFraction * 6f).dp, bottom = 14.dp)
                     ) {
                         items(artists, key = { "${it.rank}_${it.name}" }) { artist ->
                             ChartArtistRow(
@@ -483,7 +386,7 @@ fun SearchView(controller: MuseekController) {
                         state = chartTrackListState,
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
-                        contentPadding = PaddingValues(top = (collapsedFraction * 6f).dp, bottom = 14.dp)
+                        contentPadding = PaddingValues(top = (headerController.collapsedFraction * 6f).dp, bottom = 14.dp)
                     ) {
                         items(chartTracks, key = { "${it.rank}_${it.track.id}" }) { entry ->
                             ChartRankedTrackRow(

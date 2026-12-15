@@ -1022,29 +1022,23 @@ class MuseekDatabase(context: Context) : SQLiteOpenHelper(context, "museek_plus.
         val dismissed = getSystemDismissedTrackIds()
         val playlistIdSet = playlistTracks.map { it.id }.toHashSet()
         val seenInSystem = HashSet<String>(sysQueue.size)
-        val duplicateQueueIds = mutableListOf<Long>()
         val removedQueueIds = mutableListOf<Long>()
 
         for (item in sysQueue) {
-            if (!seenInSystem.add(item.track.id)) {
-                // Remove accidental duplicate rows (keep current if duplicate collides with current)
-                if (!item.isCurrent) duplicateQueueIds.add(item.queueId)
-            } else if (item.sourcePlaylistId == playlistId && !playlistIdSet.contains(item.track.id) && !item.isCurrent) {
+            seenInSystem.add(item.track.id)
+            if (item.sourcePlaylistId == playlistId && !playlistIdSet.contains(item.track.id) && !item.isCurrent) {
                 removedQueueIds.add(item.queueId)
             }
         }
 
         val missingTracks = playlistTracks.filter { !seenInSystem.contains(it.id) && !dismissed.contains(it.id) }
-        val totalChanges = duplicateQueueIds.size + removedQueueIds.size + missingTracks.size
+        val totalChanges = removedQueueIds.size + missingTracks.size
         if (totalChanges == 0) return 0
 
         val db = writableDatabase
         val now = System.currentTimeMillis()
         db.beginTransaction()
         try {
-            for (qid in duplicateQueueIds) {
-                db.delete("play_queue", "id = ?", arrayOf(qid.toString()))
-            }
             for (qid in removedQueueIds) {
                 db.delete("play_queue", "id = ?", arrayOf(qid.toString()))
             }
@@ -1085,56 +1079,146 @@ class MuseekDatabase(context: Context) : SQLiteOpenHelper(context, "museek_plus.
     }
 
     /**
-     * Plays a track immediately:
-     * - If tapping a track that already exists in SYSTEM queue from the same linked playlist,
-     *   simply jumps to that row (zero duplicate inflation!).
-     * - Otherwise inserts right after the active track inside the active tier (USER or SYSTEM).
+     * Standardized "Play Now" queue behavior:
+     * - Plays [track] immediately and pushes the previously playing track (A) to be the VERY NEXT
+     *   upcoming item, keeping all other tracks in their exact relative order.
+     * - Case 1 ([track] not in active tier): inserts right BEFORE A -> [..., X(cur), A, B, C, D...].
+     * - Case 2 ([track] already in active tier): lifts ONE matching occurrence (nearest upcoming first)
+     *   right BEFORE A -> [..., C(cur), A, B, D...] without leaving an old copy behind (while still
+     *   preserving any extra intentional duplicates).
      */
     fun playNowSmart(track: Track, sourcePlaylistId: String? = null): Pair<Long, QueueTier> {
         upsertTrack(track)
         val allQ = getQueue()
         val current = allQ.firstOrNull { it.isCurrent }
 
-        if (sourcePlaylistId != null && sourcePlaylistId == getSystemQueuePlaylistId()) {
-            val existingSys = allQ.firstOrNull { it.tier == QueueTier.SYSTEM && it.track.id == track.id }
-            if (existingSys != null) {
-                setCurrentQueueId(existingSys.queueId)
-                return existingSys.queueId to QueueTier.SYSTEM
-            }
+        if (allQ.isEmpty()) {
+            replaceSystemQueue(listOf(track), 0, sourcePlaylistId, makeCurrent = true, clearDismissed = false)
+            val createdId = getQueue().firstOrNull()?.queueId ?: -1L
+            return createdId to QueueTier.SYSTEM
         }
 
-        val targetTier = if (current?.tier == QueueTier.USER) QueueTier.USER else QueueTier.SYSTEM
+        if (current != null && current.track.id == track.id) {
+            return current.queueId to current.tier
+        }
+
+        val targetTier = current?.tier ?: if (allQ.any { it.tier == QueueTier.USER }) QueueTier.USER else QueueTier.SYSTEM
         val tierItems = allQ.filter { it.tier == targetTier }
+        val curIdx = tierItems.indexOfFirst { it.isCurrent }
+
+        val existingItem: QueueItem? = if (curIdx >= 0) {
+            tierItems.drop(curIdx + 1).firstOrNull { it.track.id == track.id }
+                ?: tierItems.take(curIdx).lastOrNull { it.track.id == track.id }
+        } else {
+            tierItems.firstOrNull { it.track.id == track.id }
+        }
+
         val db = writableDatabase
-        var insertedId = -1L
+        var resultQueueId = -1L
         db.beginTransaction()
         try {
-            val insertPos = if (current != null && current.tier == targetTier) {
-                current.queuePosition + 1
-            } else if (tierItems.isEmpty()) {
-                0
+            val curPos = if (curIdx >= 0) tierItems[curIdx].queuePosition else (tierItems.firstOrNull()?.queuePosition ?: 0)
+            if (existingItem != null) {
+                val oldPos = existingItem.queuePosition
+                if (oldPos > curPos) {
+                    // C was after A: shift [curPos .. oldPos-1] right by +1, place C at curPos (right before A!)
+                    db.execSQL(
+                        "UPDATE play_queue SET position = position + 1 WHERE queue_tier = ? AND position >= ? AND position < ?",
+                        arrayOf(targetTier.dbValue, curPos, oldPos)
+                    )
+                    db.execSQL("UPDATE play_queue SET is_current = 0")
+                    db.execSQL(
+                        "UPDATE play_queue SET position = ?, is_current = 1 WHERE id = ?",
+                        arrayOf<Any>(curPos, existingItem.queueId)
+                    )
+                } else if (oldPos < curPos) {
+                    // C was before A: shift [oldPos+1 .. curPos-1] left by -1, place C at curPos - 1 (immediately before A!)
+                    db.execSQL(
+                        "UPDATE play_queue SET position = position - 1 WHERE queue_tier = ? AND position > ? AND position < ?",
+                        arrayOf(targetTier.dbValue, oldPos, curPos)
+                    )
+                    db.execSQL("UPDATE play_queue SET is_current = 0")
+                    db.execSQL(
+                        "UPDATE play_queue SET position = ?, is_current = 1 WHERE id = ?",
+                        arrayOf<Any>(curPos - 1, existingItem.queueId)
+                    )
+                } else {
+                    db.execSQL("UPDATE play_queue SET is_current = 0")
+                    db.execSQL("UPDATE play_queue SET is_current = 1 WHERE id = ?", arrayOf<Any>(existingItem.queueId))
+                }
+                resultQueueId = existingItem.queueId
             } else {
-                tierItems.first().queuePosition
+                // Brand-new track X not in tier: insert right at curPos (BEFORE A), pushing A to curPos + 1!
+                db.execSQL(
+                    "UPDATE play_queue SET position = position + 1 WHERE queue_tier = ? AND position >= ?",
+                    arrayOf(targetTier.dbValue, curPos)
+                )
+                db.execSQL("UPDATE play_queue SET is_current = 0")
+                val cv = ContentValues().apply {
+                    put("track_id", track.id)
+                    put("position", curPos)
+                    put("source_playlist_id", sourcePlaylistId)
+                    put("is_current", 1)
+                    put("added_at", System.currentTimeMillis())
+                    put("queue_tier", targetTier.dbValue)
+                }
+                resultQueueId = db.insert("play_queue", null, cv)
             }
-            db.execSQL(
-                "UPDATE play_queue SET position = position + 1 WHERE queue_tier = ? AND position >= ?",
-                arrayOf(targetTier.dbValue, insertPos)
-            )
-            db.execSQL("UPDATE play_queue SET is_current = 0")
-            val cv = ContentValues().apply {
-                put("track_id", track.id)
-                put("position", insertPos)
-                put("source_playlist_id", sourcePlaylistId)
-                put("is_current", 1)
-                put("added_at", System.currentTimeMillis())
-                put("queue_tier", targetTier.dbValue)
-            }
-            insertedId = db.insert("play_queue", null, cv)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        return insertedId to targetTier
+        return resultQueueId to targetTier
+    }
+
+    /**
+     * Promotes a specific tapped [queueId] inside QueueView to play immediately right BEFORE the
+     * previously playing track in the same tier (pushing A to upcoming index 0 and preserving relative order).
+     */
+    fun promoteExistingQueueItemToPlayNow(queueId: Long): QueueItem? {
+        val allQ = getQueue()
+        val target = allQ.firstOrNull { it.queueId == queueId } ?: return null
+        val current = allQ.firstOrNull { it.isCurrent }
+        if (target.isCurrent) return target
+        if (current == null || current.tier != target.tier) {
+            setCurrentQueueId(target.queueId)
+            return target.copy(isCurrent = true)
+        }
+
+        val curPos = current.queuePosition
+        val oldPos = target.queuePosition
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (oldPos > curPos) {
+                db.execSQL(
+                    "UPDATE play_queue SET position = position + 1 WHERE queue_tier = ? AND position >= ? AND position < ?",
+                    arrayOf(target.tier.dbValue, curPos, oldPos)
+                )
+                db.execSQL("UPDATE play_queue SET is_current = 0")
+                db.execSQL(
+                    "UPDATE play_queue SET position = ?, is_current = 1 WHERE id = ?",
+                    arrayOf<Any>(curPos, target.queueId)
+                )
+            } else if (oldPos < curPos) {
+                db.execSQL(
+                    "UPDATE play_queue SET position = position - 1 WHERE queue_tier = ? AND position > ? AND position < ?",
+                    arrayOf(target.tier.dbValue, oldPos, curPos)
+                )
+                db.execSQL("UPDATE play_queue SET is_current = 0")
+                db.execSQL(
+                    "UPDATE play_queue SET position = ?, is_current = 1 WHERE id = ?",
+                    arrayOf<Any>(curPos - 1, target.queueId)
+                )
+            } else {
+                db.execSQL("UPDATE play_queue SET is_current = 0")
+                db.execSQL("UPDATE play_queue SET is_current = 1 WHERE id = ?", arrayOf<Any>(target.queueId))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return getQueue().firstOrNull { it.queueId == queueId }
     }
 
     fun playNow(track: Track, sourcePlaylistId: String? = null) {

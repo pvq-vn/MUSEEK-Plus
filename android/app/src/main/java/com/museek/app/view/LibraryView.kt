@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -18,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -281,6 +283,15 @@ fun LibraryView(controller: MuseekController) {
     } else {
         val pl = selectedPlaylist!!
         var headerMenuExpanded by remember { mutableStateOf(false) }
+        val detailListState = rememberLazyListState()
+        val detailHeaderController = rememberCollapsibleHeaderController(
+            listState = detailListState,
+            revealThreshold = DEFAULT_HEADER_REVEAL_THRESHOLD_DP
+        )
+
+        LaunchedEffect(pl.id) {
+            detailHeaderController.reset()
+        }
 
         Column(modifier = Modifier.fillMaxSize()) {
             // Compact detail header
@@ -401,81 +412,95 @@ fun LibraryView(controller: MuseekController) {
                 }
             }
 
-            // Compact single-line filter input
-            OutlinedTextField(
-                value = filter,
-                onValueChange = { controller.updatePlaylistFilter(it) },
-                placeholder = { Text("Tìm bài hát, nghệ sĩ...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                trailingIcon = if (filter.isNotEmpty()) {
-                    {
-                        IconButton(onClick = { controller.updatePlaylistFilter("") }) {
-                            Icon(Icons.Default.Close, contentDescription = "Xóa lọc", modifier = Modifier.size(18.dp))
+            // Collapsible sub-header (Search bar + Sort options) with shared scroll reveal threshold;
+            // Playlist title + 2 play buttons stay pinned above, exact original UI/layout/style preserved!
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .nestedScroll(detailHeaderController.nestedScrollConnection)
+            ) {
+                CollapsibleHeaderBox(controller = detailHeaderController) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Compact single-line filter input
+                        OutlinedTextField(
+                            value = filter,
+                            onValueChange = { controller.updatePlaylistFilter(it) },
+                            placeholder = { Text("Tìm bài hát, nghệ sĩ...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            trailingIcon = if (filter.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { controller.updatePlaylistFilter("") }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Xóa lọc", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            } else null,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+
+                        // Sort bar: direction toggle + smart sort chips (tap active chip again to flip ASC/DESC)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = true,
+                                onClick = { controller.toggleSortDirection() },
+                                label = {
+                                    Text(
+                                        if (sortDir == SortDirection.ASC) "↑ Tăng" else "↓ Giảm",
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            )
+                            SortField.entries.forEach { field ->
+                                val active = sortField == field
+                                FilterChip(
+                                    selected = active,
+                                    onClick = { controller.selectSortField(field) },
+                                    label = {
+                                        val arrow = if (active) (if (sortDir == SortDirection.ASC) " ↑" else " ↓") else ""
+                                        Text("${field.labelVi}$arrow", maxLines = 1, softWrap = false)
+                                    }
+                                )
+                            }
                         }
                     }
-                } else null,
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-            )
+                }
 
-            // Sort bar: direction toggle + smart sort chips (tap active chip again to flip ASC/DESC)
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilterChip(
-                    selected = true,
-                    onClick = { controller.toggleSortDirection() },
-                    label = {
-                        Text(
-                            if (sortDir == SortDirection.ASC) "↑ Tăng" else "↓ Giảm",
-                            maxLines = 1,
-                            softWrap = false
+                if (isBusy || isEnriching) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        LinearProgressIndicator(modifier = Modifier.weight(1f))
+                        if (isEnriching) {
+                            Text("Đang cập nhật View/Ngày...", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+
+                LazyColumn(
+                    state = detailListState,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(tracks, key = { it.id }) { t ->
+                        TrackRowItem(
+                            track = t,
+                            highlightSort = sortField,
+                            onPlay = { controller.playNow(t, pl.id) },
+                            onPlayNext = { controller.playNext(t, pl.id) },
+                            onAddToEnd = { controller.addToEnd(t, pl.id) },
+                            onAddToPlaylist = { pendingTrackForPlaylist = t },
+                            onRemove = { controller.removeTrackFromPlaylist(pl.id, t.id) }
                         )
                     }
-                )
-                SortField.entries.forEach { field ->
-                    val active = sortField == field
-                    FilterChip(
-                        selected = active,
-                        onClick = { controller.selectSortField(field) },
-                        label = {
-                            val arrow = if (active) (if (sortDir == SortDirection.ASC) " ↑" else " ↓") else ""
-                            Text("${field.labelVi}$arrow", maxLines = 1, softWrap = false)
-                        }
-                    )
-                }
-            }
-
-            if (isBusy || isEnriching) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    LinearProgressIndicator(modifier = Modifier.weight(1f))
-                    if (isEnriching) {
-                        Text("Đang cập nhật View/Ngày...", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                    }
-                }
-            }
-
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                items(tracks, key = { it.id }) { t ->
-                    TrackRowItem(
-                        track = t,
-                        highlightSort = sortField,
-                        onPlay = { controller.playNow(t, pl.id) },
-                        onPlayNext = { controller.playNext(t, pl.id) },
-                        onAddToEnd = { controller.addToEnd(t, pl.id) },
-                        onAddToPlaylist = { pendingTrackForPlaylist = t },
-                        onRemove = { controller.removeTrackFromPlaylist(pl.id, t.id) }
-                    )
                 }
             }
         }
