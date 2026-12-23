@@ -71,6 +71,14 @@ private data class DirectStreamClientConfig(
     val userAgent: String
 )
 
+class UnplayableVideoException(
+    val videoId: String,
+    val playabilityStatus: String,
+    val reason: String,
+    val isPermanent: Boolean,
+    message: String
+) : java.io.IOException(message)
+
 class YouTubeInnerTubeClient(
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -78,6 +86,12 @@ class YouTubeInnerTubeClient(
         .retryOnConnectionFailure(true)
         .build()
 ) {
+    // Tighter timeouts dedicated to /player stream resolution so hung sockets never stall playback for 25s+
+    private val streamHttp: OkHttpClient = http.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val streamCache = ConcurrentHashMap<String, Pair<ResolvedMediaStreams, Long>>()
     private val chartsOverviewCache = ConcurrentHashMap<String, Pair<YouTubeChartsOverview, Long>>()
@@ -102,7 +116,8 @@ class YouTubeInnerTubeClient(
         payload: JSONObject,
         headers: Map<String, String> = emptyMap(),
         origin: String = "https://www.youtube.com",
-        cookie: String? = null
+        cookie: String? = null,
+        client: OkHttpClient = http
     ): JSONObject {
         val reqBuilder = Request.Builder()
             .url("$origin/youtubei/v1/$endpoint?prettyPrint=false")
@@ -120,7 +135,7 @@ class YouTubeInnerTubeClient(
         }
         for ((k, v) in headers) reqBuilder.header(k, v)
 
-        http.newCall(reqBuilder.build()).execute().use { res ->
+        client.newCall(reqBuilder.build()).execute().use { res ->
             if (!res.isSuccessful) throw IllegalStateException("InnerTube $endpoint failed: HTTP ${res.code}")
             return JSONObject(res.body?.string() ?: "{}")
         }
@@ -818,7 +833,7 @@ class YouTubeInnerTubeClient(
                     })
                 })
             }
-            val root = postInnerTube("visitor_id", payload)
+            val root = postInnerTube("visitor_id", payload, client = streamHttp)
             val vd = root.optJSONObject("responseContext")?.optString("visitorData", "")?.ifBlank { null }
             if (!vd.isNullOrBlank()) {
                 cachedVisitorData = vd
@@ -833,7 +848,8 @@ class YouTubeInnerTubeClient(
     private fun resolveViaDirectClient(
         videoId: String,
         cfg: DirectStreamClientConfig,
-        visitorData: String?
+        visitorData: String?,
+        cookie: String? = null
     ): ResolvedMediaStreams {
         val clientObj = JSONObject().apply {
             put("clientName", cfg.clientName)
@@ -863,13 +879,24 @@ class YouTubeInnerTubeClient(
             headers["X-Goog-Visitor-Id"] = visitorData
         }
 
-        val root = postInnerTube("player", payload, headers)
+        val root = postInnerTube("player", payload, headers, cookie = cookie, client = streamHttp)
+        val playability = root.optJSONObject("playabilityStatus")
+        val status = playability?.optString("status", "").orEmpty()
+        val reason = playability?.optString("reason", "")?.ifBlank { null }
+            ?: playability?.optJSONObject("errorScreen")
+                ?.optJSONObject("playerErrorMessageRenderer")
+                ?.optJSONObject("subreason")
+                ?.let { extractRunsText(it) }
+                ?.ifBlank { null }
+            ?: status.ifBlank { "NO_STREAMING_DATA" }
+
         val streamingData = root.optJSONObject("streamingData")
-            ?: throw IllegalStateException(
-                "${cfg.name}: " + (root.optJSONObject("playabilityStatus")?.optString("reason")
-                    ?.ifBlank { null }
-                    ?: root.optJSONObject("playabilityStatus")?.optString("status")
-                    ?: "NO_STREAMING_DATA")
+            ?: throw UnplayableVideoException(
+                videoId = videoId,
+                playabilityStatus = status.ifBlank { "NO_STREAMING_DATA" },
+                reason = reason,
+                isPermanent = isPermanentPlayabilityError(status, reason),
+                message = "${cfg.name}: $reason"
             )
 
         val adaptive = streamingData.optJSONArray("adaptiveFormats")
@@ -879,7 +906,13 @@ class YouTubeInnerTubeClient(
             fallbackFormats = formats,
             userAgent = cfg.userAgent,
             clientUsed = cfg.name
-        ) ?: throw IllegalStateException("${cfg.name}: Không có luồng audio trực tiếp.")
+        ) ?: throw UnplayableVideoException(
+            videoId = videoId,
+            playabilityStatus = status.ifBlank { "NO_DIRECT_AUDIO" },
+            reason = "Không có luồng audio trực tiếp",
+            isPermanent = false,
+            message = "${cfg.name}: Không có luồng audio trực tiếp."
+        )
 
         val videoFormats = extractAllVideoFormats(
             adaptiveFormats = adaptive,
@@ -917,7 +950,8 @@ class YouTubeInnerTubeClient(
         videoId: String,
         backendBaseUrl: String = "",
         forceRefresh: Boolean = false,
-        skipClient: String? = null
+        skipClient: String? = null,
+        cookie: String? = null
     ): ResolvedMediaStreams {
         val now = System.currentTimeMillis()
         if (!forceRefresh && skipClient.isNullOrBlank()) {
@@ -936,24 +970,62 @@ class YouTubeInnerTubeClient(
         }
 
         var lastError: Exception? = null
+        var lastPermanentError: UnplayableVideoException? = null
+        var permanentClientFailures = 0
+        var loginRequiredFailures = 0
+
         for (cfg in orderedClients) {
             try {
-                val resolved = resolveViaDirectClient(videoId, cfg, visitorData)
+                val resolved = resolveViaDirectClient(videoId, cfg, visitorData, cookie = null)
                 streamCache[videoId] = resolved to (System.currentTimeMillis() + 45L * 60L * 1000L)
                 return resolved
+            } catch (e: UnplayableVideoException) {
+                lastError = e
+                if (e.playabilityStatus.equals("LOGIN_REQUIRED", ignoreCase = true)) {
+                    loginRequiredFailures++
+                }
+                if (e.isPermanent) {
+                    permanentClientFailures++
+                    lastPermanentError = e
+                }
             } catch (e: Exception) {
                 lastError = e
             }
         }
 
-        // Refresh visitorData once if stale cache caused failure
-        if (hadCachedVisitor) {
+        // If unauthenticated clients reported LOGIN_REQUIRED (e.g. age-restricted or user's private video)
+        // and user is signed in to YouTube, retry once with authenticated Cookie + SAPISIDHASH.
+        if (loginRequiredFailures > 0 && !cookie.isNullOrBlank()) {
+            val authCandidates = orderedClients.filter { it.name == "VISIONOS" || it.name == "ANDROID_VR" }
+                .ifEmpty { orderedClients.take(2) }
+            for (cfg in authCandidates) {
+                try {
+                    val resolved = resolveViaDirectClient(videoId, cfg, visitorData, cookie = cookie)
+                    streamCache[videoId] = resolved to (System.currentTimeMillis() + 45L * 60L * 1000L)
+                    return resolved
+                } catch (e: UnplayableVideoException) {
+                    lastError = e
+                    if (e.isPermanent) lastPermanentError = e
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+        }
+
+        val allClientsPermanentlyUnplayable =
+            permanentClientFailures == orderedClients.size && lastPermanentError != null
+
+        // Only refresh visitorData and run a second pass for non-permanent/transient failures
+        if (hadCachedVisitor && !allClientsPermanentlyUnplayable) {
             visitorData = getVisitorData(forceRefresh = true)
             for (cfg in orderedClients) {
                 try {
-                    val resolved = resolveViaDirectClient(videoId, cfg, visitorData)
+                    val resolved = resolveViaDirectClient(videoId, cfg, visitorData, cookie = null)
                     streamCache[videoId] = resolved to (System.currentTimeMillis() + 45L * 60L * 1000L)
                     return resolved
+                } catch (e: UnplayableVideoException) {
+                    lastError = e
+                    if (e.isPermanent) lastPermanentError = e
                 } catch (e: Exception) {
                     lastError = e
                 }
@@ -983,8 +1055,16 @@ class YouTubeInnerTubeClient(
             )
         }
 
-        throw IllegalStateException(
-            "Không thể lấy luồng âm thanh trực tiếp cho video $videoId (${lastError?.message ?: "No stream formats"})."
+        val detail = lastPermanentError?.reason ?: lastError?.message ?: "No stream formats"
+        val finalStatus = lastPermanentError?.playabilityStatus
+            ?: (lastError as? UnplayableVideoException)?.playabilityStatus
+            ?: "STREAM_RESOLVE_FAILED"
+        throw UnplayableVideoException(
+            videoId = videoId,
+            playabilityStatus = finalStatus,
+            reason = detail,
+            isPermanent = allClientsPermanentlyUnplayable || lastPermanentError != null,
+            message = "Không thể lấy luồng âm thanh trực tiếp cho video $videoId ($detail)."
         )
     }
 
@@ -1313,8 +1393,63 @@ class YouTubeInnerTubeClient(
                 osName = "visionOS",
                 osVersion = "26.5.23O471",
                 userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+            ),
+            DirectStreamClientConfig(
+                name = "ANDROID_VR",
+                clientName = "ANDROID_VR",
+                clientId = "28",
+                clientVersion = "1.65.10",
+                deviceMake = "Oculus",
+                deviceModel = "Quest 3",
+                osName = "Android",
+                osVersion = "12L",
+                userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            ),
+            DirectStreamClientConfig(
+                name = "IOS",
+                clientName = "IOS",
+                clientId = "5",
+                clientVersion = "20.10.4",
+                deviceMake = "Apple",
+                deviceModel = "iPhone16,2",
+                osName = "iPhone",
+                osVersion = "18.3.2.22D82",
+                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             )
         )
+
+        /**
+         * Classifies InnerTube playabilityStatus responses into permanent video errors
+         * (private, deleted, unavailable, copyright/region blocked, offline live, age/login wall)
+         * vs transient / anti-bot / network failures that may succeed on retry or another client.
+         */
+        fun isPermanentPlayabilityError(status: String?, reason: String?): Boolean {
+            val st = status?.trim()?.uppercase().orEmpty()
+            val rs = reason?.trim()?.lowercase().orEmpty()
+            if (rs.contains("not a bot") || rs.contains("confirm you're not a bot") || rs.contains("confirm you’re not a bot")) {
+                return false
+            }
+            if (st == "ERROR" || st == "UNPLAYABLE" || st == "LIVE_STREAM_OFFLINE" ||
+                st == "CONTENT_CHECK_REQUIRED" || st == "AGE_CHECK_REQUIRED"
+            ) {
+                return true
+            }
+            if (st == "LOGIN_REQUIRED") {
+                return true
+            }
+            return rs.contains("private") ||
+                rs.contains("unavailable") ||
+                rs.contains("removed") ||
+                rs.contains("deleted") ||
+                rs.contains("terminated") ||
+                rs.contains("copyright") ||
+                rs.contains("blocked") ||
+                rs.contains("no longer available") ||
+                rs.contains("members-only") ||
+                rs.contains("riêng tư") ||
+                rs.contains("không có sẵn") ||
+                rs.contains("bị xóa")
+        }
 
         fun selectBestAudioFormat(
             adaptiveFormats: JSONArray?,

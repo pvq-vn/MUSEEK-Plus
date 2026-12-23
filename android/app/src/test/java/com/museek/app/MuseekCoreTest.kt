@@ -574,4 +574,163 @@ class MuseekCoreTest {
         assertEquals(+80f, logic.onPreScrollY(+80f, canCollapse = false, isAtTopOfList = true), 0.01f)
         assertEquals(-320f, logic.offsetPx, 0.01f)
     }
+
+    @Test
+    fun playabilityClassifierDistinguishesPermanentVideoErrorsFromTransientBotChecks() {
+        assertTrue(YouTubeInnerTubeClient.isPermanentPlayabilityError("LOGIN_REQUIRED", "This video is private"))
+        assertTrue(YouTubeInnerTubeClient.isPermanentPlayabilityError("LOGIN_REQUIRED", "Please sign in"))
+        assertTrue(YouTubeInnerTubeClient.isPermanentPlayabilityError("ERROR", "This video is unavailable"))
+        assertTrue(YouTubeInnerTubeClient.isPermanentPlayabilityError("UNPLAYABLE", "The uploader has not made this video available in your country"))
+        assertTrue(YouTubeInnerTubeClient.isPermanentPlayabilityError("LIVE_STREAM_OFFLINE", ""))
+
+        // Anti-bot challenge is transient/client-dependent, not permanently unplayable
+        assertFalse(YouTubeInnerTubeClient.isPermanentPlayabilityError("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot"))
+        assertFalse(YouTubeInnerTubeClient.isPermanentPlayabilityError("OK", ""))
+    }
+
+    @Test
+    fun playbackAutoSkipTrackerEnforcesPauseSafetyConsecutiveCapAndErrorLogging() {
+        val tracker = PlaybackAutoSkipTracker(maxConsecutiveAutoSkips = 4)
+
+        // 1. Not playing -> watchdog must NOT run, failures ignored
+        assertFalse(tracker.shouldRunStallWatchdog())
+        val ignoredBeforeStart = tracker.evaluateFailure(
+            trackId = "yt:a", videoId = "a", trackTitle = "Song A",
+            reason = "TIMEOUT_5S", hasDistinctNextTrack = true
+        )
+        assertTrue(ignoredBeforeStart is AutoSkipDecision.Ignore)
+
+        // 2. Request playback -> watchdog armed; if user pauses, watchdog disarms and failure is ignored!
+        tracker.onPlaybackRequested(isAutoSkip = false)
+        assertTrue(tracker.shouldRunStallWatchdog())
+        tracker.onUserPaused()
+        assertFalse(tracker.shouldRunStallWatchdog())
+        val ignoredPaused = tracker.evaluateFailure(
+            trackId = "yt:a", videoId = "a", trackTitle = "Song A",
+            reason = "TIMEOUT_5S", hasDistinctNextTrack = true
+        )
+        assertTrue(ignoredPaused is AutoSkipDecision.Ignore)
+        assertEquals(0, tracker.consecutiveAutoSkipCount)
+
+        // 3. Consecutive failures auto-skip up to 4 times, then STOP on 5th to prevent offline loop
+        tracker.onPlaybackRequested(isAutoSkip = false)
+        for (i in 1..4) {
+            val dec = tracker.evaluateFailure(
+                trackId = "yt:bad_$i", videoId = "bad_$i", trackTitle = "Bad $i",
+                reason = "LOGIN_REQUIRED: This video is private",
+                clientUsed = "IOS_PRODUCER",
+                isPermanent = true,
+                hasDistinctNextTrack = true,
+                isNetworkAvailable = true
+            )
+            assertTrue("Expected SkipToNext on failure #$i", dec is AutoSkipDecision.SkipToNext)
+            assertEquals(i, (dec as AutoSkipDecision.SkipToNext).consecutiveCount)
+            tracker.onPlaybackRequested(isAutoSkip = true) // preserves consecutive count
+        }
+        val stopped = tracker.evaluateFailure(
+            trackId = "yt:bad_5", videoId = "bad_5", trackTitle = "Bad 5",
+            reason = "TIMEOUT_5S",
+            hasDistinctNextTrack = true,
+            isNetworkAvailable = false
+        )
+        assertTrue(stopped is AutoSkipDecision.StopPlayback)
+        assertFalse(tracker.desiredPlaying)
+        assertTrue((stopped as AutoSkipDecision.StopPlayback).userMessage.contains("mạng", ignoreCase = true))
+
+        // Verify structured error logs recorded with videoId and reason
+        val logs = tracker.getRecentLogs()
+        assertEquals(5, logs.size)
+        assertEquals("bad_5", logs.first().videoId)
+        assertTrue(logs.first().actionTaken.startsWith("STOP_MAX_CONSECUTIVE_SKIPS"))
+        assertEquals("bad_1", logs.last().videoId)
+        assertEquals("LOGIN_REQUIRED: This video is private", logs.last().reason)
+
+        // 4. Audio starts playing -> immediately disarms watchdog and resets consecutive skip counter
+        tracker.onPlaybackRequested(isAutoSkip = false)
+        assertTrue(tracker.shouldRunStallWatchdog())
+        tracker.onAudioPlaybackStarted()
+        assertFalse(tracker.shouldRunStallWatchdog())
+        assertEquals(0, tracker.consecutiveAutoSkipCount)
+
+        // 5. Single-track queue with no distinct next track -> stops cleanly instead of looping
+        tracker.onPlaybackRequested(isAutoSkip = false)
+        val noNext = tracker.evaluateFailure(
+            trackId = "yt:only", videoId = "only", trackTitle = "Only Track",
+            reason = "ERROR: unavailable", isPermanent = true, hasDistinctNextTrack = false
+        )
+        assertTrue(noNext is AutoSkipDecision.StopPlayback)
+    }
+
+    @Test
+    fun moveToTopOfTierAndPreShuffledPromotionHonorTwoTierQueueRules() {
+        fun mkTrack(id: String) = Track(id = "yt:$id", sourceId = id, title = "Song $id", artist = "A")
+        val u0 = QueueItem(1L, 0, null, isCurrent = true, track = mkTrack("U0"), tier = QueueTier.USER)
+        val u1 = QueueItem(2L, 1, null, isCurrent = false, track = mkTrack("U1"), tier = QueueTier.USER)
+        val u2 = QueueItem(3L, 2, null, isCurrent = false, track = mkTrack("U2"), tier = QueueTier.USER)
+        val u3 = QueueItem(4L, 3, null, isCurrent = false, track = mkTrack("U3"), tier = QueueTier.USER)
+
+        // 1. Active track inside same tier -> moves target right AFTER current (top of upcoming!)
+        val res1 = TwoTierQueuePlanner.reorderMoveToTopOfTier(listOf(u0, u1, u2, u3), targetQueueId = 4L)
+        assertEquals(listOf("yt:U0", "yt:U3", "yt:U1", "yt:U2"), res1.map { it.track.id })
+        assertEquals(listOf(0, 1, 2, 3), res1.map { it.queuePosition })
+        assertTrue(res1[0].isCurrent)
+
+        // 2. Previously played track (before current) moved to top -> jumps right AFTER current!
+        val prevList = listOf(
+            u0.copy(isCurrent = false, queuePosition = 0),
+            u1.copy(isCurrent = false, queuePosition = 1),
+            u2.copy(isCurrent = true, queuePosition = 2),
+            u3.copy(isCurrent = false, queuePosition = 3)
+        )
+        val res2 = TwoTierQueuePlanner.reorderMoveToTopOfTier(prevList, targetQueueId = 1L)
+        assertEquals(listOf("yt:U1", "yt:U2", "yt:U0", "yt:U3"), res2.map { it.track.id })
+        assertTrue(res2[1].isCurrent)
+        assertEquals("yt:U0", res2[2].track.id)
+
+        // 3. No active track inside this tier (playback is in the other tier) -> moves to index 0!
+        val sysItems = listOf(
+            QueueItem(10L, 0, "pl1", isCurrent = false, track = mkTrack("S0"), tier = QueueTier.SYSTEM),
+            QueueItem(11L, 1, "pl1", isCurrent = false, track = mkTrack("S1"), tier = QueueTier.SYSTEM),
+            QueueItem(12L, 2, "pl1", isCurrent = false, track = mkTrack("S2"), tier = QueueTier.SYSTEM)
+        )
+        val res3 = TwoTierQueuePlanner.reorderMoveToTopOfTier(sysItems, targetQueueId = 12L)
+        assertEquals(listOf("yt:S2", "yt:S0", "yt:S1"), res3.map { it.track.id })
+        assertEquals(listOf(0, 1, 2), res3.map { it.queuePosition })
+
+        // 4. Staged pre-shuffled system queue lifts promoted track to index 0
+        val staged = listOf(mkTrack("S0"), mkTrack("S1"), mkTrack("S2"))
+        val promotedStaged = TwoTierQueuePlanner.promoteTrackInPreShuffled(staged, "yt:S2")
+        assertEquals(listOf("yt:S2", "yt:S0", "yt:S1"), promotedStaged?.map { it.id })
+    }
+
+    @Test
+    fun defaultMergedPlaylistSourceMatchingPreventsDuplicatesAcrossUrlVariants() {
+        assertEquals(2, MuseekDatabase.DEFAULT_MUSIC_PLAYLIST_SOURCES.size)
+        assertFalse(MuseekDatabase.DEFAULT_MUSIC_PLAYLIST_NAME.contains("mặc định", ignoreCase = true))
+
+        assertTrue(
+            MuseekDatabase.hasAnyMatchingSource(
+                listOf("https://www.youtube.com/playlist?list=PLWRJ-RXvPTRA"),
+                MuseekDatabase.DEFAULT_MUSIC_PLAYLIST_SOURCES
+            )
+        )
+        assertTrue(
+            MuseekDatabase.hasAnyMatchingSource(
+                listOf("https://music.youtube.com/playlist?list=VLPLeF5Zdq9cJZI&si=otherToken"),
+                MuseekDatabase.DEFAULT_MUSIC_PLAYLIST_SOURCES
+            )
+        )
+        assertFalse(
+            MuseekDatabase.hasAnyMatchingSource(
+                listOf("https://www.youtube.com/playlist?list=PL_OTHER_USER_LIST"),
+                MuseekDatabase.DEFAULT_MUSIC_PLAYLIST_SOURCES
+            )
+        )
+        assertFalse(
+            MuseekDatabase.hasAnyMatchingSource(
+                emptyList(),
+                MuseekDatabase.DEFAULT_MUSIC_PLAYLIST_SOURCES
+            )
+        )
+    }
 }

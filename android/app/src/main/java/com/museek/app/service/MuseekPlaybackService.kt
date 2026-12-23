@@ -21,6 +21,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -29,6 +30,7 @@ import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -326,8 +328,8 @@ class MuseekPlaybackService : MediaSessionService() {
         super.onCreate()
 
         val httpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
@@ -368,7 +370,34 @@ class MuseekPlaybackService : MediaSessionService() {
             }
         }
 
-        val mediaSourceFactory = MuseekMediaSourceFactory(DefaultMediaSourceFactory(resolvingDataSourceFactory))
+        // Fast-fail on permanently unplayable videos (private/deleted/unavailable/404/410) instead of
+        // wasting 15-40s inside ExoPlayer's default 3x IOException retry loop, and cap transient retries.
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                var cur: Throwable? = loadErrorInfo.exception
+                var depth = 0
+                while (cur != null && depth < 8) {
+                    if (cur is UnplayableVideoException && cur.isPermanent) {
+                        return C.TIME_UNSET
+                    }
+                    if (cur is HttpDataSource.InvalidResponseCodeException &&
+                        (cur.responseCode == 404 || cur.responseCode == 410)
+                    ) {
+                        return C.TIME_UNSET
+                    }
+                    cur = cur.cause
+                    depth++
+                }
+                return if (loadErrorInfo.errorCount <= 1) 500L else C.TIME_UNSET
+            }
+
+            override fun getMinimumLoadableRetryCount(dataType: Int): Int = 1
+        }
+
+        val mediaSourceFactory = MuseekMediaSourceFactory(
+            DefaultMediaSourceFactory(resolvingDataSourceFactory)
+                .setLoadErrorHandlingPolicy(loadErrorPolicy)
+        )
 
         // Generous buffer allows ExoPlayer to pre-buffer the entire current song + next song in RAM
         // before the screen enters Doze/power-save mode.
@@ -398,7 +427,7 @@ class MuseekPlaybackService : MediaSessionService() {
         player.repeatMode = Player.REPEAT_MODE_OFF
 
         // Authoritative service-level listener handles gapless auto-transitions, Repeat-1,
-        // Sleep-Timer End-of-Track pause, Queue end, and automatic screen-off error recovery.
+        // Sleep-Timer End-of-Track pause, Queue end, 5s stall watchdog signals, and screen-off recovery.
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 if (player.playWhenReady) {
@@ -413,6 +442,15 @@ class MuseekPlaybackService : MediaSessionService() {
                 )
             }
 
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                (application as? MuseekApp)?.controller?.onServiceIsPlayingChanged(
+                    isPlaying = isPlaying,
+                    playWhenReady = player.playWhenReady,
+                    playbackState = player.playbackState,
+                    activeMediaId = player.currentMediaItem?.mediaId
+                )
+            }
+
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (playWhenReady && player.playbackState != Player.STATE_ENDED && player.playbackState != Player.STATE_IDLE) {
                     acquirePlaybackLocks()
@@ -422,6 +460,12 @@ class MuseekPlaybackService : MediaSessionService() {
                     }
                     releasePlaybackLocks()
                 }
+                (application as? MuseekApp)?.controller?.onServicePlayWhenReadyChanged(
+                    playWhenReady = playWhenReady,
+                    reason = reason,
+                    playbackState = player.playbackState,
+                    activeMediaId = player.currentMediaItem?.mediaId
+                )
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -437,10 +481,16 @@ class MuseekPlaybackService : MediaSessionService() {
                         if (!player.playWhenReady) releasePlaybackLocks()
                     }
                 }
+                (application as? MuseekApp)?.controller?.onServicePlaybackStateChanged(
+                    playbackState = playbackState,
+                    playWhenReady = player.playWhenReady,
+                    isPlaying = player.isPlaying,
+                    activeMediaId = player.currentMediaItem?.mediaId
+                )
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // Keep WakeLock held while controller schedules auto-recovery retry
+                // Keep WakeLock held while controller evaluates fast recovery or auto-skip
                 acquirePlaybackLocks(60_000L)
                 (application as? MuseekApp)?.controller?.onServicePlayerError(
                     error = error,

@@ -238,7 +238,7 @@ data class AppUpdateInfo(
 )
 
 data class AppUpdateUiState(
-    val currentVersion: String = "1.3.0",
+    val currentVersion: String = "1.4.0",
     val isChecking: Boolean = false,
     val isDownloading: Boolean = false,
     val downloadProgress: Float = 0f,

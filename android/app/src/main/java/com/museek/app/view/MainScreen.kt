@@ -48,15 +48,52 @@ fun MainScreen(controller: MuseekController) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(toastMsg) {
-        if (!toastMsg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(toastMsg!!)
-            controller.clearToast()
+        val msg = toastMsg
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            try {
+                snackbarHostState.showSnackbar(
+                    message = msg,
+                    duration = SnackbarDuration.Short
+                )
+            } finally {
+                controller.clearToast(msg)
+            }
         }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) { data ->
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.95f),
+                            contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                            shadowElevation = 4.dp
+                        ) {
+                            Text(
+                                text = data.visuals.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            },
             topBar = {
                 TopAppBar(
                     title = {

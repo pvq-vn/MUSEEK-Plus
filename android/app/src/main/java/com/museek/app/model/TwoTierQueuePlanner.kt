@@ -104,6 +104,54 @@ object TwoTierQueuePlanner {
     }
 
     /**
+     * Moves a specific [targetQueueId] to the very top of upcoming playback inside its tier:
+     * - If another track inside this tier is currently playing ([isCurrent] == true), places [targetQueueId]
+     *   immediately AFTER that current track (upcoming index 0) so it jumps to the top of the visible list
+     *   and plays immediately next — even if it was previously in the played section.
+     * - If no track inside this tier is currently playing (playback is in the other tier), places [targetQueueId]
+     *   at index 0 of the tier.
+     * - If [targetQueueId] is itself the currently playing track, moves it to index 0 while preserving [isCurrent].
+     */
+    fun reorderMoveToTopOfTier(
+        tierItems: List<QueueItem>,
+        targetQueueId: Long
+    ): List<QueueItem> {
+        val targetIdx = tierItems.indexOfFirst { it.queueId == targetQueueId }
+        if (targetIdx < 0 || tierItems.size <= 1) return tierItems
+
+        val target = tierItems[targetIdx]
+        val list = tierItems.toMutableList()
+        list.removeAt(targetIdx)
+
+        val insertIdx = if (target.isCurrent) {
+            0
+        } else {
+            val curIdxAfterRemoval = list.indexOfFirst { it.isCurrent }
+            if (curIdxAfterRemoval >= 0) curIdxAfterRemoval + 1 else 0
+        }
+        list.add(insertIdx.coerceIn(0, list.size), target)
+        return list.mapIndexed { idx, it -> it.copy(queuePosition = idx) }
+    }
+
+    /**
+     * Keeps a staged background pre-shuffled System Queue consistent when the user explicitly
+     * moves a track to the top of the System Queue while the last User Queue track is playing.
+     */
+    fun promoteTrackInPreShuffled(
+        preShuffled: List<Track>?,
+        trackId: String
+    ): List<Track>? {
+        if (preShuffled.isNullOrEmpty()) return preShuffled
+        val idx = preShuffled.indexOfFirst { it.id == trackId }
+        if (idx <= 0) return preShuffled
+        return ArrayList<Track>(preShuffled.size).apply {
+            add(preShuffled[idx])
+            addAll(preShuffled.subList(0, idx))
+            addAll(preShuffled.subList(idx + 1, preShuffled.size))
+        }
+    }
+
+    /**
      * Returns the last item of [userQueue] if and only if we should start background pre-shuffling
      * [systemQueue] right now (i.e. playback just entered the last track of User Queue, User Queue
      * Repeat is OFF, and System Queue has tracks waiting).

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
@@ -20,7 +21,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -30,6 +34,7 @@ import coil3.compose.AsyncImage
 import com.museek.app.controller.MuseekController
 import com.museek.app.model.QueueItem
 import com.museek.app.model.QueueTier
+import com.museek.app.model.Track
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -40,8 +45,10 @@ fun QueueView(
     val userQueue by controller.userQueue.collectAsState()
     val systemQueue by controller.systemQueue.collectAsState()
     val userQueueRepeat by controller.userQueueRepeat.collectAsState()
+    val playlists by controller.playlists.collectAsState()
 
     var saveDialogTier by remember { mutableStateOf<QueueTier?>(null) }
+    var pendingTrackForPlaylist by remember { mutableStateOf<Track?>(null) }
 
     val userCurrentIdx = remember(userQueue) { userQueue.indexOfFirst { it.isCurrent } }
     val sysCurrentIdx = remember(systemQueue) { systemQueue.indexOfFirst { it.isCurrent } }
@@ -81,8 +88,13 @@ fun QueueView(
     }
 
     val opaqueCanvas = MaterialTheme.colorScheme.background
+    val isDarkCanvas = opaqueCanvas.luminance() < 0.5f
     val userHeaderOpaqueColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f).compositeOver(opaqueCanvas)
-    val systemHeaderOpaqueColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f).compositeOver(opaqueCanvas)
+    val systemHeaderOpaqueColor = if (isDarkCanvas) {
+        Color(0xFF263146)
+    } else {
+        Color(0xFFE1E8F5)
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         if (userQueue.isEmpty() && systemQueue.isEmpty()) {
@@ -145,6 +157,10 @@ fun QueueView(
                                     controller.moveQueueItemInTier(activeItem.tier, activeIdxInTier, activeIdxInTier + 1)
                                 }
                             },
+                            onMoveToTop = { controller.moveQueueItemToTopInTier(activeItem.tier, activeItem.queueId) },
+                            onAddToUserQueueTop = { controller.playNext(activeItem.track, activeItem.sourcePlaylistId) },
+                            onAddToUserQueueEnd = { controller.addToEnd(activeItem.track, activeItem.sourcePlaylistId) },
+                            onAddToPlaylist = { pendingTrackForPlaylist = activeItem.track },
                             onRemove = { controller.removeQueueItem(activeItem.queueId) }
                         )
                     }
@@ -174,6 +190,7 @@ fun QueueView(
                         ) {
                             Surface(
                                 color = userHeaderOpaqueColor,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
                                 shape = MaterialTheme.shapes.medium,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -266,6 +283,10 @@ fun QueueView(
                             onSelect = { controller.promoteAndPlayQueueItem(item) },
                             onMoveUp = { if (idx > 0) controller.moveQueueItemInTier(QueueTier.USER, idx, idx - 1) },
                             onMoveDown = { if (idx in 0 until userQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.USER, idx, idx + 1) },
+                            onMoveToTop = { controller.moveQueueItemToTopInTier(QueueTier.USER, item.queueId) },
+                            onAddToUserQueueTop = { controller.playNext(item.track, item.sourcePlaylistId) },
+                            onAddToUserQueueEnd = { controller.addToEnd(item.track, item.sourcePlaylistId) },
+                            onAddToPlaylist = { pendingTrackForPlaylist = item.track },
                             onRemove = { controller.removeQueueItem(item.queueId) }
                         )
                     }
@@ -281,6 +302,10 @@ fun QueueView(
                             onSelect = { controller.promoteAndPlayQueueItem(item) },
                             onMoveUp = { if (idx > 0) controller.moveQueueItemInTier(QueueTier.USER, idx, idx - 1) },
                             onMoveDown = { if (idx in 0 until userQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.USER, idx, idx + 1) },
+                            onMoveToTop = { controller.moveQueueItemToTopInTier(QueueTier.USER, item.queueId) },
+                            onAddToUserQueueTop = { controller.playNext(item.track, item.sourcePlaylistId) },
+                            onAddToUserQueueEnd = { controller.addToEnd(item.track, item.sourcePlaylistId) },
+                            onAddToPlaylist = { pendingTrackForPlaylist = item.track },
                             onRemove = { controller.removeQueueItem(item.queueId) }
                         )
                     }
@@ -313,6 +338,7 @@ fun QueueView(
                         ) {
                             Surface(
                                 color = systemHeaderOpaqueColor,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
                                 shape = MaterialTheme.shapes.medium,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -400,6 +426,10 @@ fun QueueView(
                                 onSelect = { controller.promoteAndPlayQueueItem(item) },
                                 onMoveUp = { if (actualIdx > 0) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx - 1) },
                                 onMoveDown = { if (actualIdx in 0 until systemQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx + 1) },
+                                onMoveToTop = { controller.moveQueueItemToTopInTier(QueueTier.SYSTEM, item.queueId) },
+                                onAddToUserQueueTop = { controller.playNext(item.track, item.sourcePlaylistId) },
+                                onAddToUserQueueEnd = { controller.addToEnd(item.track, item.sourcePlaylistId) },
+                                onAddToPlaylist = { pendingTrackForPlaylist = item.track },
                                 onRemove = { controller.removeQueueItem(item.queueId) }
                             )
                         }
@@ -426,6 +456,10 @@ fun QueueView(
                                 onSelect = { controller.promoteAndPlayQueueItem(item) },
                                 onMoveUp = { if (actualIdx > 0) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx - 1) },
                                 onMoveDown = { if (actualIdx in 0 until systemQueue.lastIndex) controller.moveQueueItemInTier(QueueTier.SYSTEM, actualIdx, actualIdx + 1) },
+                                onMoveToTop = { controller.moveQueueItemToTopInTier(QueueTier.SYSTEM, item.queueId) },
+                                onAddToUserQueueTop = { controller.playNext(item.track, item.sourcePlaylistId) },
+                                onAddToUserQueueEnd = { controller.addToEnd(item.track, item.sourcePlaylistId) },
+                                onAddToPlaylist = { pendingTrackForPlaylist = item.track },
                                 onRemove = { controller.removeQueueItem(item.queueId) }
                             )
                         }
@@ -469,6 +503,49 @@ fun QueueView(
             }
         )
     }
+
+    pendingTrackForPlaylist?.let { track ->
+        SaveToPlaylistDialog(
+            controller = controller,
+            track = track,
+            playlists = playlists,
+            onDismiss = { pendingTrackForPlaylist = null }
+        )
+    }
+}
+
+@Composable
+private fun CompactQueueMenuItem(
+    icon: ImageVector,
+    label: String,
+    isDestructive: Boolean = false,
+    onClick: () -> Unit
+) {
+    val textColor = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+    val iconColor = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconColor,
+            modifier = Modifier.size(17.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            color = textColor,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
 }
 
 @Composable
@@ -481,8 +558,13 @@ private fun QueueTrackRow(
     onSelect: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
+    onMoveToTop: () -> Unit,
+    onAddToUserQueueTop: () -> Unit,
+    onAddToUserQueueEnd: () -> Unit,
+    onAddToPlaylist: () -> Unit,
     onRemove: () -> Unit
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
     val containerColor = if (isCurrent) {
         MaterialTheme.colorScheme.primaryContainer
     } else {
@@ -527,8 +609,91 @@ private fun QueueTrackRow(
             IconButton(onClick = onMoveDown, enabled = indexInTier in 0 until (tierSize - 1), modifier = Modifier.size(30.dp)) {
                 Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Xuống", modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = onRemove, modifier = Modifier.size(30.dp)) {
-                Icon(Icons.Default.Close, contentDescription = "Xóa", modifier = Modifier.size(18.dp))
+            Box {
+                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        Icons.Default.MoreVert,
+                        contentDescription = "Tùy chọn",
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    if (item.tier == QueueTier.USER) {
+                        CompactQueueMenuItem(
+                            icon = Icons.Default.VerticalAlignTop,
+                            label = "Đưa lên đầu hàng đợi",
+                            onClick = {
+                                menuExpanded = false
+                                onMoveToTop()
+                            }
+                        )
+                        CompactQueueMenuItem(
+                            icon = Icons.AutoMirrored.Filled.PlaylistAdd,
+                            label = "Thêm vào playlist",
+                            onClick = {
+                                menuExpanded = false
+                                onAddToPlaylist()
+                            }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), thickness = 0.5.dp)
+                        CompactQueueMenuItem(
+                            icon = Icons.Default.DeleteOutline,
+                            label = "Xóa khỏi hàng đợi",
+                            isDestructive = true,
+                            onClick = {
+                                menuExpanded = false
+                                onRemove()
+                            }
+                        )
+                    } else {
+                        CompactQueueMenuItem(
+                            icon = Icons.AutoMirrored.Filled.PlaylistPlay,
+                            label = "Thêm vào đầu hàng đợi người dùng",
+                            onClick = {
+                                menuExpanded = false
+                                onAddToUserQueueTop()
+                            }
+                        )
+                        CompactQueueMenuItem(
+                            icon = Icons.AutoMirrored.Filled.QueueMusic,
+                            label = "Thêm vào cuối hàng đợi người dùng",
+                            onClick = {
+                                menuExpanded = false
+                                onAddToUserQueueEnd()
+                            }
+                        )
+                        CompactQueueMenuItem(
+                            icon = Icons.Default.VerticalAlignTop,
+                            label = "Đưa lên đầu hàng đợi hệ thống",
+                            onClick = {
+                                menuExpanded = false
+                                onMoveToTop()
+                            }
+                        )
+                        CompactQueueMenuItem(
+                            icon = Icons.AutoMirrored.Filled.PlaylistAdd,
+                            label = "Thêm vào playlist",
+                            onClick = {
+                                menuExpanded = false
+                                onAddToPlaylist()
+                            }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), thickness = 0.5.dp)
+                        CompactQueueMenuItem(
+                            icon = Icons.Default.DeleteOutline,
+                            label = "Xóa khỏi hàng đợi",
+                            isDestructive = true,
+                            onClick = {
+                                menuExpanded = false
+                                onRemove()
+                            }
+                        )
+                    }
+                }
             }
         }
     }

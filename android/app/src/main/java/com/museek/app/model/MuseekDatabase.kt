@@ -72,6 +72,22 @@ class MuseekDatabase(context: Context) : SQLiteOpenHelper(context, "museek_plus.
     }
 
     companion object {
+        const val DEFAULT_MUSIC_SEEDED_KEY = "default_music_playlist_seeded"
+        const val DEFAULT_MUSIC_PLAYLIST_NAME = "Âm nhạc 🎶"
+
+        val DEFAULT_MUSIC_PLAYLIST_SOURCES: List<MergedPlaylistSource> = listOf(
+            MergedPlaylistSource(
+                sourceUrl = "https://youtube.com/playlist?list=PLWRJ-RXvPTRA&si=NQWeecZe6TDVVjHB",
+                sourceTitle = "ÂM NHẠC",
+                sourceType = "youtube"
+            ),
+            MergedPlaylistSource(
+                sourceUrl = "https://youtube.com/playlist?list=PLeF5Zdq9cJZI&si=Ybiqt2IMvY5K43oI",
+                sourceTitle = "Âm nhạc 🎶",
+                sourceType = "youtube"
+            )
+        )
+
         fun canonicalizeSourceUrl(rawUrl: String): String {
             val trimmed = rawUrl.trim()
             if (trimmed.isBlank()) return ""
@@ -83,6 +99,30 @@ class MuseekDatabase(context: Context) : SQLiteOpenHelper(context, "museek_plus.
                 }
             }
             return trimmed
+        }
+
+        fun normalizeSourceKey(rawUrl: String): String {
+            val canonical = canonicalizeSourceUrl(rawUrl)
+            if (canonical.isBlank()) return ""
+            val parsed = MultiPlatformUrlParser.parse(canonical)
+            return if (parsed != null) {
+                "${parsed.platform}:${parsed.kind}:${parsed.id.removePrefix("VL").trim()}"
+            } else {
+                canonical
+            }
+        }
+
+        fun hasAnyMatchingSource(
+            existingSourceUrls: Collection<String>,
+            targetSources: List<MergedPlaylistSource>
+        ): Boolean {
+            if (existingSourceUrls.isEmpty() || targetSources.isEmpty()) return false
+            val targetKeys = targetSources.map { normalizeSourceKey(it.sourceUrl) }.filter { it.isNotBlank() }.toSet()
+            if (targetKeys.isEmpty()) return false
+            return existingSourceUrls.any { url ->
+                val key = normalizeSourceKey(url)
+                key.isNotBlank() && targetKeys.contains(key)
+            }
         }
     }
 
@@ -439,6 +479,63 @@ class MuseekDatabase(context: Context) : SQLiteOpenHelper(context, "museek_plus.
 
     fun listPlaylistsWithSourceUrl(): List<Playlist> =
         listPlaylists().filter { !it.sourceUrl.isNullOrBlank() || it.mergedSourceCount > 0 }
+
+    fun playlistExists(playlistId: String): Boolean {
+        if (playlistId.isBlank()) return false
+        readableDatabase.rawQuery("SELECT 1 FROM playlists WHERE id = ? LIMIT 1", arrayOf(playlistId)).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
+    /**
+     * One-time initialization of the starter merged music playlist for new installs / devices that
+     * have never had these sources initialized before:
+     * - Checks persistent flag [DEFAULT_MUSIC_SEEDED_KEY] so deleting the playlist later NEVER recreates it.
+     * - Checks all existing playlists.source_url and playlist_merged_sources.source_url for any matching
+     *   YouTube playlist ID so existing devices that already have either source NEVER get a duplicate.
+     * - Creates a completely standard merged playlist (no "Default" label/badge) synced by the existing
+     *   multi-source background sync engine.
+     */
+    @Synchronized
+    fun ensureDefaultMergedMusicPlaylistIfNeeded(): Boolean {
+        if (getSetting(DEFAULT_MUSIC_SEEDED_KEY, "") == "1") return false
+
+        val existingSourceUrls = mutableListOf<String>()
+        readableDatabase.rawQuery(
+            "SELECT source_url FROM playlists WHERE source_url IS NOT NULL AND TRIM(source_url) != ''",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val u = c.getString(0)?.trim().orEmpty()
+                if (u.isNotBlank()) existingSourceUrls.add(u)
+            }
+        }
+        readableDatabase.rawQuery(
+            "SELECT source_url FROM playlist_merged_sources WHERE source_url IS NOT NULL AND TRIM(source_url) != ''",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val u = c.getString(0)?.trim().orEmpty()
+                if (u.isNotBlank()) existingSourceUrls.add(u)
+            }
+        }
+
+        if (hasAnyMatchingSource(existingSourceUrls, DEFAULT_MUSIC_PLAYLIST_SOURCES)) {
+            setSetting(DEFAULT_MUSIC_SEEDED_KEY, "1")
+            return false
+        }
+
+        val pl = createPlaylist(
+            name = DEFAULT_MUSIC_PLAYLIST_NAME,
+            description = "",
+            coverUrl = null,
+            sourceType = "merged",
+            sourceUrl = null
+        )
+        recordMergedSources(pl.id, DEFAULT_MUSIC_PLAYLIST_SOURCES)
+        setSetting(DEFAULT_MUSIC_SEEDED_KEY, "1")
+        return true
+    }
 
     fun getPlaylistIdsContainingTrack(trackId: String): Set<String> {
         val tid = trackId.trim()
@@ -1334,6 +1431,27 @@ class MuseekDatabase(context: Context) : SQLiteOpenHelper(context, "museek_plus.
         } finally {
             db.endTransaction()
         }
+    }
+
+    fun moveQueueItemToTopInTier(tier: QueueTier, queueId: Long): QueueItem? {
+        val currentList = getQueueByTier(tier)
+        val target = currentList.firstOrNull { it.queueId == queueId } ?: return null
+        val reordered = TwoTierQueuePlanner.reorderMoveToTopOfTier(currentList, queueId)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val stmt = db.compileStatement("UPDATE play_queue SET position = ? WHERE id = ?")
+            for (item in reordered) {
+                stmt.clearBindings()
+                stmt.bindLong(1, item.queuePosition.toLong())
+                stmt.bindLong(2, item.queueId)
+                stmt.executeUpdateDelete()
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return reordered.firstOrNull { it.queueId == queueId } ?: target
     }
 
     fun moveQueueItem(fromIdx: Int, toIdx: Int) {

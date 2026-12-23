@@ -3,8 +3,11 @@ package com.museek.app.controller
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.view.TextureView
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -21,6 +24,7 @@ import com.museek.app.service.MuseekPlaybackService
 import com.museek.app.service.ResolvedMediaStreams
 import com.museek.app.service.StreamHeaderRegistry
 import com.museek.app.service.TrackingSession
+import com.museek.app.service.UnplayableVideoException
 import com.museek.app.service.YouTubeHistoryTracker
 import com.museek.app.service.YouTubeInnerTubeClient
 import kotlinx.coroutines.*
@@ -51,8 +55,10 @@ class MuseekController(context: Context) {
     private var sleepTimerJob: Job? = null
     private var chartsJob: Job? = null
     private var retryJob: Job? = null
+    private var playbackWatchdogJob: Job? = null
     private var historySessionJob: Job? = null
     private var playbackRequestSeq = 0L
+    private var watchdogSeq = 0L
     private var currentTrackRetryCount = 0
     private var lastResolvedClient: String? = null
     private var activeResolvedStreams: ResolvedMediaStreams? = null
@@ -62,6 +68,8 @@ class MuseekController(context: Context) {
     private var lastTransitionKey: String? = null
     private var lastTransitionAtMs: Long = 0L
     private var lastHandledErrorAtMs: Long = 0L
+    private var lastAutoSkipKey: String? = null
+    private var lastAutoSkipAtMs: Long = 0L
     private var pendingAutoResumeTrackId: String? = null
     private var pendingAutoResumePositionMs: Long = 0L
     private var highResEnrichJob: Job? = null
@@ -70,11 +78,16 @@ class MuseekController(context: Context) {
     @Volatile private var preShuffledForLastUserQueueId: Long? = null
     private var preShuffleGeneration: Long = 0L
 
+    private val autoSkipTracker = PlaybackAutoSkipTracker()
+    private val _playbackErrorLogs = MutableStateFlow<List<PlaybackErrorLogEntry>>(emptyList())
+    val playbackErrorLogs: StateFlow<List<PlaybackErrorLogEntry>> = _playbackErrorLogs.asStateFlow()
+
     private val resolvedStreamsByTrackId = ConcurrentHashMap<String, ResolvedMediaStreams>()
     private val forceRefreshOnceTrackIds = ConcurrentHashMap.newKeySet<String>()
     private val skipClientByTrackId = ConcurrentHashMap<String, String>()
 
     companion object {
+        private const val TAG_PLAYBACK = "MuseekPlayback"
         private const val EXO_LOOKAHEAD_COUNT = 30
         private const val MAX_AUTO_RETRIES = 3
     }
@@ -224,10 +237,21 @@ class MuseekController(context: Context) {
     val syncProgress: StateFlow<AccountSyncProgress> = _syncProgress.asStateFlow()
 
     init {
-        refreshAll()
         connectMediaService()
-        startAutoSyncOnStartup()
+        initializeStartup()
         checkForUpdates(manual = false)
+    }
+
+    private fun initializeStartup() {
+        scope.launch(Dispatchers.IO) {
+            val seededDefault = try {
+                db.ensureDefaultMergedMusicPlaylistIfNeeded()
+            } catch (_: Exception) {
+                false
+            }
+            refreshAll()
+            startAutoSyncOnStartup(immediate = seededDefault)
+        }
     }
 
     private fun attachMediaController(controller: MediaController) {
@@ -241,6 +265,12 @@ class MuseekController(context: Context) {
         controller.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _playback.value = _playback.value.copy(isPlaying = isPlaying)
+                if (isPlaying) {
+                    val activeId = controller.currentMediaItem?.mediaId
+                    if (activeId != null && activeId == _playback.value.currentTrack?.id) {
+                        onAudioPlaybackStartedForTrack(activeId)
+                    }
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -252,6 +282,12 @@ class MuseekController(context: Context) {
                         currentTrackRetryCount = 0
                         pendingAutoResumeTrackId = null
                         _playback.value = _playback.value.copy(isBuffering = false, statusMessage = null)
+                        if (controller.isPlaying) {
+                            val activeId = controller.currentMediaItem?.mediaId
+                            if (activeId != null && activeId == _playback.value.currentTrack?.id) {
+                                onAudioPlaybackStartedForTrack(activeId)
+                            }
+                        }
                     }
                     else -> {
                         _playback.value = _playback.value.copy(isBuffering = false)
@@ -318,6 +354,9 @@ class MuseekController(context: Context) {
                     if (activeMediaId == curTrack.id) {
                         val posMs = ctrl.currentPosition.coerceAtLeast(0L)
                         val durMs = ctrl.duration.takeIf { it > 0L } ?: (curTrack.durationSec * 1000L)
+                        if (ctrl.isPlaying) {
+                            onAudioPlaybackStartedForTrack(activeMediaId)
+                        }
                         _playback.value = _playback.value.copy(
                             positionMs = posMs,
                             durationMs = durMs,
@@ -349,26 +388,46 @@ class MuseekController(context: Context) {
 
         val resolved = ytClient.resolveTrackToYouTube(queuedTrack)
         val ytVideoId = resolved.youtubeVideoId
-            ?: throw IllegalStateException("Không tìm thấy video YouTube tương ứng cho \"${queuedTrack.title}\".")
+            ?: throw UnplayableVideoException(
+                videoId = queuedTrack.sourceId,
+                playabilityStatus = "NO_YOUTUBE_ID",
+                reason = "Không tìm thấy video YouTube tương ứng cho \"${queuedTrack.title}\"",
+                isPermanent = true,
+                message = "Không tìm thấy video YouTube tương ứng cho \"${queuedTrack.title}\"."
+            )
 
         val forceRefresh = forceRefreshOnceTrackIds.remove(trackId)
         val skipClient = skipClientByTrackId.remove(trackId)
+        val ytCookie = try { db.getAccount("youtube")?.cookie } catch (_: Exception) { null }
 
         val streams = try {
             ytClient.resolveMediaStreams(
                 videoId = ytVideoId,
                 backendBaseUrl = _backendUrl.value,
                 forceRefresh = forceRefresh,
-                skipClient = skipClient
+                skipClient = skipClient,
+                cookie = ytCookie
             )
-        } catch (_: Exception) {
-            // Brief backoff retry handles transient socket wakeups while screen is off
-            try { Thread.sleep(1000L) } catch (_: InterruptedException) {}
+        } catch (e: UnplayableVideoException) {
+            // Never stall with sleep/retry when YouTube explicitly reports a permanently unplayable video
+            if (e.isPermanent) throw e
+            try { Thread.sleep(350L) } catch (_: InterruptedException) {}
             ytClient.resolveMediaStreams(
                 videoId = ytVideoId,
                 backendBaseUrl = _backendUrl.value,
                 forceRefresh = true,
-                skipClient = skipClient
+                skipClient = skipClient,
+                cookie = ytCookie
+            )
+        } catch (_: Exception) {
+            // Brief backoff retry handles transient socket wakeups while screen is off
+            try { Thread.sleep(350L) } catch (_: InterruptedException) {}
+            ytClient.resolveMediaStreams(
+                videoId = ytVideoId,
+                backendBaseUrl = _backendUrl.value,
+                forceRefresh = true,
+                skipClient = skipClient,
+                cookie = ytCookie
             )
         }
 
@@ -608,6 +667,224 @@ class MuseekController(context: Context) {
         }
     }
 
+    private fun isNetworkConnected(): Boolean {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun extractErrorDetails(throwable: Throwable?): Triple<Boolean, String?, String> {
+        var cur: Throwable? = throwable
+        var depth = 0
+        while (cur != null && depth < 10) {
+            if (cur is UnplayableVideoException) {
+                val detail = if (cur.reason.isNotBlank()) "${cur.playabilityStatus}: ${cur.reason}" else cur.playabilityStatus
+                return Triple(cur.isPermanent, cur.videoId, detail)
+            }
+            cur = cur.cause
+            depth++
+        }
+        val detail = when (throwable) {
+            is PlaybackException -> throwable.cause?.localizedMessage ?: throwable.errorCodeName
+            else -> throwable?.localizedMessage ?: throwable?.javaClass?.simpleName ?: "Unknown error"
+        }
+        return Triple(false, null, detail)
+    }
+
+    private fun hasDistinctNextTrackInQueue(failedTrackId: String): Boolean {
+        val userQ = _userQueue.value
+        val sysQ = _systemQueue.value
+        val curUserIdx = userQ.indexOfFirst { it.isCurrent }
+        if (curUserIdx >= 0) {
+            return when {
+                curUserIdx < userQ.lastIndex -> true
+                _userQueueRepeat.value -> userQ.size > 1
+                else -> sysQ.isNotEmpty()
+            }
+        }
+        if (userQ.isNotEmpty()) {
+            return true
+        }
+        return sysQ.size > 1
+    }
+
+    private fun cancelPlaybackWatchdog() {
+        watchdogSeq++
+        playbackWatchdogJob?.cancel()
+        playbackWatchdogJob = null
+    }
+
+    private fun armPlaybackWatchdog(track: Track, isAutoSkip: Boolean) {
+        autoSkipTracker.onPlaybackRequested(isAutoSkip = isAutoSkip)
+        val token = ++watchdogSeq
+        playbackWatchdogJob?.cancel()
+        playbackWatchdogJob = scope.launch(Dispatchers.Main.immediate) {
+            delay(PlaybackAutoSkipTracker.PLAYBACK_STALL_TIMEOUT_MS)
+            if (token != watchdogSeq) return@launch
+            if (!autoSkipTracker.shouldRunStallWatchdog()) return@launch
+            val activeTrack = _playback.value.currentTrack
+            if (activeTrack?.id != track.id) return@launch
+
+            val ctrl = mediaController
+            if (ctrl != null && !ctrl.playWhenReady && ctrl.playbackState != Player.STATE_IDLE && ctrl.playerError == null) {
+                autoSkipTracker.onUserPaused()
+                return@launch
+            }
+            if (ctrl != null && ctrl.isPlaying && ctrl.currentMediaItem?.mediaId == track.id) {
+                onAudioPlaybackStartedForTrack(track.id)
+                return@launch
+            }
+
+            // Still unable to produce audio after 5 seconds -> cancel stuck attempt & auto-skip safely
+            playJob?.cancel()
+            retryJob?.cancel()
+            track.youtubeVideoId?.let { ytClient.invalidateStreamCache(it) }
+            resolvedStreamsByTrackId.remove(track.id)
+            handleTrackFailureAndMaybeSkip(
+                track = track,
+                reason = "TIMEOUT_5S: Quá 5 giây chưa phát được tiếng (kẹt tải đệm/chuẩn bị)",
+                isPermanent = false
+            )
+        }
+    }
+
+    private fun onAudioPlaybackStartedForTrack(mediaId: String?) {
+        if (mediaId == null || _playback.value.currentTrack?.id != mediaId) return
+        cancelPlaybackWatchdog()
+        autoSkipTracker.onAudioPlaybackStarted()
+        currentTrackRetryCount = 0
+        pendingAutoResumeTrackId = null
+    }
+
+    private fun handleTrackFailureAndMaybeSkip(
+        track: Track,
+        reason: String,
+        isPermanent: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        val curQueueId = _queue.value.firstOrNull { it.isCurrent }?.queueId ?: -1L
+        val dedupeKey = "${track.id}::$curQueueId"
+        if (dedupeKey == lastAutoSkipKey && (now - lastAutoSkipAtMs) < 800L) {
+            return
+        }
+        lastAutoSkipKey = dedupeKey
+        lastAutoSkipAtMs = now
+
+        cancelPlaybackWatchdog()
+        retryJob?.cancel()
+        playJob?.cancel()
+
+        val videoId = track.youtubeVideoId ?: track.sourceId
+        val decision = autoSkipTracker.evaluateFailure(
+            trackId = track.id,
+            videoId = videoId,
+            trackTitle = track.title,
+            reason = reason,
+            clientUsed = lastResolvedClient,
+            isPermanent = isPermanent,
+            hasDistinctNextTrack = hasDistinctNextTrackInQueue(track.id),
+            isNetworkAvailable = isNetworkConnected(),
+            nowMs = now
+        )
+        _playbackErrorLogs.value = autoSkipTracker.getRecentLogs()
+
+        Log.w(
+            TAG_PLAYBACK,
+            "Playback failure videoId=$videoId trackId=${track.id} title=\"${track.title}\" " +
+                "client=${lastResolvedClient ?: "none"} permanent=$isPermanent reason=$reason decision=$decision"
+        )
+
+        when (decision) {
+            is AutoSkipDecision.Ignore -> {
+                MuseekPlaybackService.instance?.releasePlaybackLocks()
+            }
+            is AutoSkipDecision.SkipToNext -> {
+                MuseekPlaybackService.instance?.acquirePlaybackLocks(60_000L)
+                _playback.value = _playback.value.copy(
+                    isPlaying = false,
+                    isBuffering = true,
+                    statusMessage = "Đang chuyển bài do lỗi (${decision.consecutiveCount}/${decision.maxAllowed})..."
+                )
+                notifyUser("Bỏ qua bài lỗi: ${track.title}")
+                nextTrackInternal(wrap = true, isAutoSkip = true)
+            }
+            is AutoSkipDecision.StopPlayback -> {
+                pendingAutoResumeTrackId = null
+                mediaController?.pause()
+                MuseekPlaybackService.instance?.releasePlaybackLocks()
+                _playback.value = _playback.value.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    statusMessage = decision.userMessage
+                )
+                notifyUser(decision.userMessage)
+            }
+        }
+    }
+
+    fun onServiceIsPlayingChanged(
+        isPlaying: Boolean,
+        playWhenReady: Boolean,
+        playbackState: Int,
+        activeMediaId: String?
+    ) {
+        scope.launch(Dispatchers.Main.immediate) {
+            if (isPlaying && playbackState == Player.STATE_READY && activeMediaId != null &&
+                _playback.value.currentTrack?.id == activeMediaId
+            ) {
+                onAudioPlaybackStartedForTrack(activeMediaId)
+                _playback.value = _playback.value.copy(
+                    isPlaying = true,
+                    isBuffering = false,
+                    statusMessage = null
+                )
+            }
+        }
+    }
+
+    fun onServicePlayWhenReadyChanged(
+        playWhenReady: Boolean,
+        reason: Int,
+        playbackState: Int,
+        activeMediaId: String?
+    ) {
+        scope.launch(Dispatchers.Main.immediate) {
+            if (!playWhenReady) {
+                autoSkipTracker.onUserPaused()
+                cancelPlaybackWatchdog()
+                retryJob?.cancel()
+                pendingAutoResumeTrackId = null
+            } else if (playbackState != Player.STATE_READY) {
+                val cur = _playback.value.currentTrack
+                if (cur != null && (activeMediaId == null || activeMediaId == cur.id) &&
+                    !autoSkipTracker.hasStartedAudioForCurrentTrack && playbackWatchdogJob?.isActive != true
+                ) {
+                    armPlaybackWatchdog(cur, isAutoSkip = false)
+                }
+            }
+        }
+    }
+
+    fun onServicePlaybackStateChanged(
+        playbackState: Int,
+        playWhenReady: Boolean,
+        isPlaying: Boolean,
+        activeMediaId: String?
+    ) {
+        scope.launch(Dispatchers.Main.immediate) {
+            if (playbackState == Player.STATE_READY && isPlaying && activeMediaId != null &&
+                _playback.value.currentTrack?.id == activeMediaId
+            ) {
+                onAudioPlaybackStartedForTrack(activeMediaId)
+            }
+        }
+    }
+
     private fun applyTransitionPlaybackUi(targetTrack: Track): Boolean {
         val cachedStreams = resolvedStreamsByTrackId[targetTrack.id]
         activeResolvedStreams = cachedStreams
@@ -619,9 +896,13 @@ class MuseekController(context: Context) {
         val chosenLabel = cachedStreams?.let {
             YouTubeInnerTubeClient.chooseVideoFormat(it.videoFormats, _mvQualityPref.value)?.qualityLabel
         }
+        val ctrl = mediaController
+        val alreadyFlowing = ctrl != null && ctrl.isPlaying && ctrl.playbackState == Player.STATE_READY &&
+            ctrl.currentMediaItem?.mediaId == targetTrack.id
         _playback.value = _playback.value.copy(
             currentTrack = targetTrack,
-            isPlaying = true,
+            isPlaying = alreadyFlowing || (ctrl?.playWhenReady != false),
+            isBuffering = !alreadyFlowing,
             positionMs = 0L,
             durationMs = (cachedStreams?.durationSec ?: targetTrack.durationSec) * 1000L,
             ytSynced = false,
@@ -632,6 +913,11 @@ class MuseekController(context: Context) {
             availableVideoQualities = cachedStreams?.let { toQualityOptions(it) } ?: emptyList(),
             statusMessage = null
         )
+        if (alreadyFlowing) {
+            onAudioPlaybackStartedForTrack(targetTrack.id)
+        } else if (ctrl == null || ctrl.playWhenReady) {
+            armPlaybackWatchdog(targetTrack, isAutoSkip = false)
+        }
         return keepMvMode
     }
 
@@ -641,6 +927,8 @@ class MuseekController(context: Context) {
     fun onServicePausedAtEndOfTrack() {
         scope.launch(Dispatchers.Main.immediate) {
             if (_sleepTimer.value.active && _sleepTimer.value.endOfTrack) {
+                autoSkipTracker.onUserPaused()
+                cancelPlaybackWatchdog()
                 finalizeCompletedTrack(_playback.value.currentTrack, _playback.value.durationMs)
                 sleepTimerJob?.cancel()
                 _sleepTimer.value = SleepTimerState()
@@ -667,6 +955,8 @@ class MuseekController(context: Context) {
             finalizeCompletedTrack(_playback.value.currentTrack, _playback.value.durationMs)
 
             if (_sleepTimer.value.active && _sleepTimer.value.endOfTrack) {
+                autoSkipTracker.onUserPaused()
+                cancelPlaybackWatchdog()
                 sleepTimerJob?.cancel()
                 _sleepTimer.value = SleepTimerState()
                 MuseekPlaybackService.instance?.setPauseAtEndOfMediaItems(false)
@@ -694,6 +984,8 @@ class MuseekController(context: Context) {
                     // User Queue finished with no System Queue behind it -> auto-clear User Queue cleanly
                     invalidatePreShuffle()
                     _userQueueRepeat.value = false
+                    autoSkipTracker.onUserManualReset(keepDesiredPlaying = false)
+                    cancelPlaybackWatchdog()
                     scope.launch(Dispatchers.IO) {
                         db.clearUserQueue()
                         val freshQ = db.getQueue()
@@ -715,22 +1007,22 @@ class MuseekController(context: Context) {
             if (curSysIdx in 0 until sysQ.lastIndex) {
                 selectQueueItem(sysQ[curSysIdx + 1])
             } else {
+                autoSkipTracker.onUserManualReset(keepDesiredPlaying = false)
+                cancelPlaybackWatchdog()
                 _playback.value = _playback.value.copy(isPlaying = false)
             }
         }
     }
 
     /**
-     * Authoritative service-level error recovery: invalidates stale/403/IP-bound YouTube URLs,
-     * alternates InnerTube client, retries up to 3x with exponential backoff while holding WakeLock,
-     * and arms automatic resume when network or screen returns if device temporarily lost connectivity.
+     * Authoritative service-level error recovery:
+     * - Permanent video errors (private/deleted/unavailable/blocked): log & auto-skip immediately.
+     * - Startup transient errors (before audio starts): 1 fast alternate-client retry within the 5s watchdog,
+     *   then auto-skip cleanly (respecting pause & consecutive skip safety cap).
+     * - Mid-song transient errors (after audio was already playing): refresh URL & resume in-place.
      */
     fun onServicePlayerError(error: PlaybackException, failedMediaId: String?, resumePositionMs: Long) {
         scope.launch(Dispatchers.Main.immediate) {
-            val now = System.currentTimeMillis()
-            if (now - lastHandledErrorAtMs < 1200L) return@launch
-            lastHandledErrorAtMs = now
-
             val trackId = failedMediaId ?: _playback.value.currentTrack?.id
             val failedTrack = _queue.value.firstOrNull { it.track.id == trackId }?.track ?: _playback.value.currentTrack
             if (trackId == null || failedTrack == null) {
@@ -738,20 +1030,94 @@ class MuseekController(context: Context) {
                 return@launch
             }
 
+            val (isPermanent, _, errDetail) = extractErrorDetails(error)
+            val now = System.currentTimeMillis()
+            if (trackId == _playback.value.currentTrack?.id && !isPermanent && (now - lastHandledErrorAtMs) < 900L) {
+                return@launch
+            }
+            lastHandledErrorAtMs = now
+
             // Invalidate cached URL so next resolve fetches a fresh URL bound to current network/IP
             failedTrack.youtubeVideoId?.let { ytClient.invalidateStreamCache(it) }
             resolvedStreamsByTrackId.remove(trackId)
             forceRefreshOnceTrackIds.add(trackId)
             lastResolvedClient?.let { skipClientByTrackId[trackId] = it }
 
+            Log.w(
+                TAG_PLAYBACK,
+                "PlayerError videoId=${failedTrack.youtubeVideoId ?: failedTrack.sourceId} " +
+                    "trackId=$trackId started=${autoSkipTracker.hasStartedAudioForCurrentTrack} " +
+                    "permanent=$isPermanent retry=$currentTrackRetryCount detail=$errDetail"
+            )
+
+            if (!autoSkipTracker.desiredPlaying) {
+                cancelPlaybackWatchdog()
+                retryJob?.cancel()
+                MuseekPlaybackService.instance?.releasePlaybackLocks()
+                return@launch
+            }
+
+            // 1. Permanently unplayable video -> skip immediately without wasting retry loops
+            if (isPermanent) {
+                handleTrackFailureAndMaybeSkip(
+                    track = failedTrack,
+                    reason = errDetail,
+                    isPermanent = true
+                )
+                return@launch
+            }
+
+            // 2. Startup error before audio ever played -> 1 fast alternate-client retry inside the 5s budget, else skip!
+            if (!autoSkipTracker.hasStartedAudioForCurrentTrack) {
+                retryJob?.cancel()
+                if (currentTrackRetryCount < 1 && isNetworkConnected()) {
+                    currentTrackRetryCount += 1
+                    _playback.value = _playback.value.copy(
+                        isPlaying = false,
+                        isBuffering = true,
+                        statusMessage = "Đang thử nguồn phát dự phòng..."
+                    )
+                    MuseekPlaybackService.instance?.acquirePlaybackLocks(60_000L)
+                    retryJob = scope.launch {
+                        delay(400L)
+                        if (!autoSkipTracker.desiredPlaying) return@launch
+                        val ctrl = mediaController ?: awaitMediaController() ?: return@launch
+                        val curIdx = ctrl.currentMediaItemIndex
+                        if (curIdx in 0 until ctrl.mediaItemCount && ctrl.getMediaItemAt(curIdx).mediaId == trackId && !_playback.value.isVideoMode) {
+                            ctrl.seekTo(curIdx, 0L)
+                            ctrl.prepare()
+                            ctrl.setPlaybackSpeed(_playbackSpeed.value)
+                            ctrl.play()
+                        } else {
+                            playTrackInternal(
+                                track = failedTrack,
+                                forceRefresh = true,
+                                skipClient = lastResolvedClient,
+                                isRetry = true,
+                                startPositionMs = 0L,
+                                resetWatchdog = false
+                            )
+                        }
+                    }
+                } else {
+                    handleTrackFailureAndMaybeSkip(
+                        track = failedTrack,
+                        reason = errDetail,
+                        isPermanent = false
+                    )
+                }
+                return@launch
+            }
+
+            // 3. Mid-song transient drop (audio was already playing) -> preserve in-place resume recovery
             retryJob?.cancel()
             if (currentTrackRetryCount < MAX_AUTO_RETRIES) {
                 currentTrackRetryCount += 1
                 val attempt = currentTrackRetryCount
                 val backoffMs = when (attempt) {
-                    1 -> 1500L
-                    2 -> 3500L
-                    else -> 7000L
+                    1 -> 1200L
+                    2 -> 2500L
+                    else -> 5000L
                 }
                 _playback.value = _playback.value.copy(
                     isPlaying = false,
@@ -761,10 +1127,10 @@ class MuseekController(context: Context) {
                 MuseekPlaybackService.instance?.acquirePlaybackLocks(60_000L)
                 retryJob = scope.launch {
                     delay(backoffMs)
+                    if (!autoSkipTracker.desiredPlaying) return@launch
                     val ctrl = mediaController ?: awaitMediaController() ?: return@launch
                     val curIdx = ctrl.currentMediaItemIndex
                     if (curIdx in 0 until ctrl.mediaItemCount && ctrl.getMediaItemAt(curIdx).mediaId == trackId && !_playback.value.isVideoMode) {
-                        // Retry in place on ExoPlayer's native queue (preserves all upcoming tracks!)
                         ctrl.seekTo(curIdx, resumePositionMs.coerceAtLeast(0L))
                         ctrl.prepare()
                         ctrl.setPlaybackSpeed(_playbackSpeed.value)
@@ -775,15 +1141,14 @@ class MuseekController(context: Context) {
                             forceRefresh = true,
                             skipClient = lastResolvedClient,
                             isRetry = true,
-                            startPositionMs = resumePositionMs.coerceAtLeast(0L)
+                            startPositionMs = resumePositionMs.coerceAtLeast(0L),
+                            resetWatchdog = false
                         )
                     }
                 }
             } else {
-                // Arm automatic recovery when network reconnects or screen wakes up
                 pendingAutoResumeTrackId = trackId
                 pendingAutoResumePositionMs = resumePositionMs.coerceAtLeast(0L)
-                val errDetail = error.cause?.localizedMessage ?: error.errorCodeName
                 _playback.value = _playback.value.copy(
                     isPlaying = false,
                     isBuffering = false,
@@ -818,6 +1183,7 @@ class MuseekController(context: Context) {
             val curIdx = ctrl.currentMediaItemIndex
             if (curIdx in 0 until ctrl.mediaItemCount && ctrl.getMediaItemAt(curIdx).mediaId == pendingId && !_playback.value.isVideoMode) {
                 _playback.value = _playback.value.copy(isBuffering = true, statusMessage = "Đang khôi phục phát nhạc...")
+                armPlaybackWatchdog(track, isAutoSkip = false)
                 ctrl.seekTo(curIdx, resumePos)
                 ctrl.prepare()
                 ctrl.setPlaybackSpeed(_playbackSpeed.value)
@@ -918,6 +1284,8 @@ class MuseekController(context: Context) {
                 _sleepTimer.value = SleepTimerState(active = remaining > 0, remainingSec = remaining, endOfTrack = false)
             }
             if (isActive && remaining <= 0) {
+                autoSkipTracker.onUserPaused()
+                cancelPlaybackWatchdog()
                 _sleepTimer.value = SleepTimerState()
                 mediaController?.pause()
                 _playback.value = _playback.value.copy(isPlaying = false)
@@ -940,8 +1308,10 @@ class MuseekController(context: Context) {
         notifyUser("Đã hủy hẹn giờ tắt")
     }
 
-    fun clearToast() {
-        _toastMessage.value = null
+    fun clearToast(expected: String? = null) {
+        if (expected == null || _toastMessage.value == expected) {
+            _toastMessage.value = null
+        }
     }
 
     private fun notifyUser(msg: String) {
@@ -1049,7 +1419,8 @@ class MuseekController(context: Context) {
     private fun commitUserQueueFinishedToSystem(
         stagedTracks: List<Track>?,
         activeTrack: Track?,
-        alreadyPlayingInExo: Boolean
+        alreadyPlayingInExo: Boolean,
+        isAutoSkip: Boolean = false
     ) {
         val prevLastUserTrackId = _userQueue.value.lastOrNull()?.track?.id
         val mode = _shuffleMode.value
@@ -1090,6 +1461,8 @@ class MuseekController(context: Context) {
                 withContext(Dispatchers.Main) {
                     applyQueueLists(freshQ, linkedPlaylistId = linkedPlId)
                     if (!alreadyPlayingInExo) {
+                        autoSkipTracker.onUserManualReset(keepDesiredPlaying = false)
+                        cancelPlaybackWatchdog()
                         _playback.value = _playback.value.copy(isPlaying = false)
                     }
                 }
@@ -1116,7 +1489,7 @@ class MuseekController(context: Context) {
                         upgradeActiveTrackToMv(freshActive, cachedStreams)
                     }
                 } else {
-                    playTrackInternal(freshActive)
+                    playTrackInternal(freshActive, isAutoSkip = isAutoSkip)
                 }
             }
         }
@@ -1458,13 +1831,13 @@ class MuseekController(context: Context) {
      * Scans ALL playlists that have any linked source(s) (including merged sources A, B, C inside A)
      * without blocking UI interactions or setting isBusy.
      */
-    fun startAutoSyncOnStartup() {
+    fun startAutoSyncOnStartup(immediate: Boolean = false) {
         if (!autoSyncRunning.compareAndSet(false, true)) return
         autoSyncJob?.cancel()
         autoSyncJob = scope.launch(Dispatchers.IO) {
             try {
-                // Brief startup delay so initial UI render & playback resume remain completely instant
-                delay(2500L)
+                // Brief startup delay so initial UI render & playback resume remain instant
+                delay(if (immediate) 300L else 2500L)
                 val targetPlaylists = db.listPlaylistsWithSourceUrl()
                 if (targetPlaylists.isEmpty()) return@launch
 
@@ -1474,21 +1847,30 @@ class MuseekController(context: Context) {
                 var grandTotalAdded = 0
 
                 for (pl in targetPlaylists) {
+                    if (!db.playlistExists(pl.id)) continue
                     val sources = db.getAllSyncSources(pl.id)
                     if (sources.isEmpty()) continue
                     var plAdded = 0
+                    var lastIncrementalRefreshMs = 0L
                     for (src in sources) {
+                        if (!db.playlistExists(pl.id)) break
                         try {
                             var sourceStreamed = false
                             val imported = ytClient.importFromUrl(src.sourceUrl, spToken, ytCookie) { batch, _, _ ->
                                 sourceStreamed = true
+                                if (!db.playlistExists(pl.id)) return@importFromUrl
                                 val added = db.addTracksToPlaylist(pl.id, batch, respectExclusions = true)
                                 if (added > 0) {
                                     plAdded += added
                                     grandTotalAdded += added
+                                    val now = System.currentTimeMillis()
+                                    if (lastIncrementalRefreshMs == 0L || (now - lastIncrementalRefreshMs) >= 2000L) {
+                                        lastIncrementalRefreshMs = now
+                                        refreshPlaylistsAndDetail()
+                                    }
                                 }
                             }
-                            if (!sourceStreamed && imported.tracks.isNotEmpty()) {
+                            if (!sourceStreamed && imported.tracks.isNotEmpty() && db.playlistExists(pl.id)) {
                                 val added = db.addTracksToPlaylist(pl.id, imported.tracks, respectExclusions = true)
                                 if (added > 0) {
                                     plAdded += added
@@ -1499,7 +1881,7 @@ class MuseekController(context: Context) {
                             // Isolate failures per source so remaining sources still sync silently
                         }
                     }
-                    if (plAdded > 0) {
+                    if (plAdded > 0 && db.playlistExists(pl.id)) {
                         refreshPlaylistsAndDetail()
                     }
                 }
@@ -1507,7 +1889,7 @@ class MuseekController(context: Context) {
                 if (grandTotalAdded > 0) {
                     refreshAll()
                     withContext(Dispatchers.Main) {
-                        notifyUser("Tự động đồng bộ: đã cập nhật +$grandTotalAdded bài hát mới")
+                        notifyUser("Tự động đồng bộ: +$grandTotalAdded bài hát mới")
                     }
                 }
             } catch (_: CancellationException) {
@@ -1845,8 +2227,6 @@ class MuseekController(context: Context) {
     }
 
     fun playNext(track: Track, sourcePlaylistId: String? = null) {
-        val wasUserQueueEmpty = _userQueue.value.isEmpty()
-        val wasPlayingSystem = _systemQueue.value.any { it.isCurrent }
         invalidatePreShuffle()
         scope.launch(Dispatchers.IO) {
             db.enqueueUserPlayNext(track, sourcePlaylistId)
@@ -1858,19 +2238,12 @@ class MuseekController(context: Context) {
                 // and delays pre-shuffling until the NEW last track starts playing!
                 maybeTriggerPreShuffleForCurrentUserTrack()
                 syncUpcomingExoPlayerQueue()
-                val msg = if (wasUserQueueEmpty && wasPlayingSystem) {
-                    "Đã tạo Hàng đợi người dùng & thêm \"${track.title}\" phát tiếp"
-                } else {
-                    "Đã thêm \"${track.title}\" vào Hàng đợi người dùng (phát tiếp)"
-                }
-                notifyUser(msg)
+                notifyUser("Thêm đầu hàng đợi: ${track.title}")
             }
         }
     }
 
     fun addToEnd(track: Track, sourcePlaylistId: String? = null) {
-        val wasUserQueueEmpty = _userQueue.value.isEmpty()
-        val wasPlayingSystem = _systemQueue.value.any { it.isCurrent }
         invalidatePreShuffle()
         scope.launch(Dispatchers.IO) {
             db.enqueueUserAddToEnd(track, sourcePlaylistId)
@@ -1881,12 +2254,7 @@ class MuseekController(context: Context) {
                 // Adding to end of User Queue ALWAYS creates a new last track -> never use stale pre-shuffle!
                 maybeTriggerPreShuffleForCurrentUserTrack()
                 syncUpcomingExoPlayerQueue()
-                val msg = if (wasUserQueueEmpty && wasPlayingSystem) {
-                    "Đã tạo Hàng đợi người dùng & thêm \"${track.title}\""
-                } else {
-                    "Đã thêm \"${track.title}\" vào cuối Hàng đợi người dùng"
-                }
-                notifyUser(msg)
+                notifyUser("Thêm cuối hàng đợi: ${track.title}")
             }
         }
     }
@@ -1945,7 +2313,7 @@ class MuseekController(context: Context) {
         }
     }
 
-    fun selectQueueItem(item: QueueItem) {
+    fun selectQueueItem(item: QueueItem, isAutoSkip: Boolean = false) {
         scope.launch(Dispatchers.IO) {
             db.setCurrentQueueId(item.queueId)
             val linkedPlId = db.getSystemQueuePlaylistId()
@@ -1983,6 +2351,14 @@ class MuseekController(context: Context) {
                         pendingAutoResumeTrackId = null
                         currentTrackRetryCount = 0
                         MuseekPlaybackService.instance?.acquirePlaybackLocks()
+                        _playback.value = _playback.value.copy(
+                            currentTrack = item.track,
+                            positionMs = 0L,
+                            durationMs = item.track.durationSec * 1000L,
+                            isBuffering = true,
+                            statusMessage = null
+                        )
+                        armPlaybackWatchdog(item.track, isAutoSkip = isAutoSkip)
                         ctrl.seekToDefaultPosition(matchedExoIdx)
                         ctrl.prepare()
                         ctrl.setPlaybackSpeed(_playbackSpeed.value)
@@ -1991,7 +2367,7 @@ class MuseekController(context: Context) {
                         return@withContext
                     }
                 }
-                playTrackInternal(item.track)
+                playTrackInternal(item.track, isAutoSkip = isAutoSkip)
             }
         }
     }
@@ -2027,6 +2403,8 @@ class MuseekController(context: Context) {
                             selectQueueItem(userQ.last())
                         } else {
                             _userQueueRepeat.value = false
+                            autoSkipTracker.onUserManualReset(keepDesiredPlaying = false)
+                            cancelPlaybackWatchdog()
                             mediaController?.pause()
                             _playback.value = _playback.value.copy(isPlaying = false)
                         }
@@ -2035,6 +2413,8 @@ class MuseekController(context: Context) {
                     } else if (userQ.isNotEmpty()) {
                         selectQueueItem(userQ.first())
                     } else {
+                        autoSkipTracker.onUserManualReset(keepDesiredPlaying = false)
+                        cancelPlaybackWatchdog()
                         mediaController?.pause()
                         _playback.value = _playback.value.copy(isPlaying = false)
                     }
@@ -2059,6 +2439,29 @@ class MuseekController(context: Context) {
                 applyQueueLists(q, linkedPlaylistId = linkedPlId)
                 maybeTriggerPreShuffleForCurrentUserTrack()
                 syncUpcomingExoPlayerQueue()
+            }
+        }
+    }
+
+    fun moveQueueItemToTopInTier(tier: QueueTier, queueId: Long) {
+        scope.launch(Dispatchers.IO) {
+            val moved = db.moveQueueItemToTopInTier(tier, queueId) ?: return@launch
+            val linkedPlId = db.getSystemQueuePlaylistId()
+            val q = db.getQueue()
+            withContext(Dispatchers.Main) {
+                if (tier == QueueTier.USER) {
+                    invalidatePreShuffle()
+                } else if (pendingPreShuffledSystem != null) {
+                    pendingPreShuffledSystem = TwoTierQueuePlanner.promoteTrackInPreShuffled(
+                        pendingPreShuffledSystem,
+                        moved.track.id
+                    )
+                }
+                applyQueueLists(q, linkedPlaylistId = linkedPlId)
+                maybeTriggerPreShuffleForCurrentUserTrack()
+                syncUpcomingExoPlayerQueue()
+                val prefix = if (tier == QueueTier.USER) "Lên đầu hàng đợi" else "Lên đầu hàng đợi hệ thống"
+                notifyUser("$prefix: ${moved.track.title}")
             }
         }
     }
@@ -2149,6 +2552,8 @@ class MuseekController(context: Context) {
                     if (sysQ.isNotEmpty()) {
                         selectQueueItem(sysQ.first())
                     } else {
+                        autoSkipTracker.onUserManualReset(keepDesiredPlaying = false)
+                        cancelPlaybackWatchdog()
                         mediaController?.stop()
                         mediaController?.clearMediaItems()
                         MuseekPlaybackService.instance?.releasePlaybackLocks()
@@ -2242,6 +2647,8 @@ class MuseekController(context: Context) {
                     if (userQ.isNotEmpty()) {
                         selectQueueItem(userQ.first())
                     } else {
+                        autoSkipTracker.onUserManualReset(keepDesiredPlaying = false)
+                        cancelPlaybackWatchdog()
                         retryJob?.cancel()
                         playJob?.cancel()
                         pendingAutoResumeTrackId = null
@@ -2261,6 +2668,8 @@ class MuseekController(context: Context) {
     }
 
     fun clearQueue() {
+        autoSkipTracker.onUserManualReset(keepDesiredPlaying = false)
+        cancelPlaybackWatchdog()
         retryJob?.cancel()
         playJob?.cancel()
         invalidatePreShuffle()
@@ -2586,7 +2995,9 @@ class MuseekController(context: Context) {
         forceRefresh: Boolean = false,
         skipClient: String? = null,
         isRetry: Boolean = false,
-        startPositionMs: Long = 0L
+        startPositionMs: Long = 0L,
+        isAutoSkip: Boolean = false,
+        resetWatchdog: Boolean = true
     ) {
         val reqId = ++playbackRequestSeq
         playJob?.cancel()
@@ -2599,6 +3010,9 @@ class MuseekController(context: Context) {
             currentTrackRetryCount = 0
             countedCurrentTrack = false
             lastHeartbeatMs = 0L
+        }
+        if (resetWatchdog) {
+            armPlaybackWatchdog(track, isAutoSkip = isAutoSkip)
         }
         if (forceRefresh) {
             track.youtubeVideoId?.let { ytClient.invalidateStreamCache(it) }
@@ -2659,12 +3073,21 @@ class MuseekController(context: Context) {
                 // MV MODE PATH (only when screen is interactive and user explicitly enabled MV):
                 val streamsAndTrack = withContext(Dispatchers.IO) {
                     val resolved = ytClient.resolveTrackToYouTube(track)
-                    val ytVideoId = resolved.youtubeVideoId ?: throw IllegalStateException("Không tìm thấy video YouTube tương ứng.")
+                    val ytVideoId = resolved.youtubeVideoId
+                        ?: throw UnplayableVideoException(
+                            videoId = track.sourceId,
+                            playabilityStatus = "NO_YOUTUBE_ID",
+                            reason = "Không tìm thấy video YouTube tương ứng.",
+                            isPermanent = true,
+                            message = "Không tìm thấy video YouTube tương ứng."
+                        )
+                    val ytCookie = try { db.getAccount("youtube")?.cookie } catch (_: Exception) { null }
                     val streams = ytClient.resolveMediaStreams(
                         videoId = ytVideoId,
                         backendBaseUrl = _backendUrl.value,
                         forceRefresh = forceRefresh,
-                        skipClient = skipClient
+                        skipClient = skipClient,
+                        cookie = ytCookie
                     )
                     resolvedStreamsByTrackId[resolved.id] = streams
                     db.upsertTrack(resolved)
@@ -2724,10 +3147,13 @@ class MuseekController(context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                MuseekPlaybackService.instance?.releasePlaybackLocks()
                 if (reqId != playbackRequestSeq) return@launch
-                _playback.value = _playback.value.copy(isPlaying = false, isBuffering = false, statusMessage = e.message)
-                notifyUser("Lỗi phát nhạc: ${e.message}")
+                val (isPermanent, _, detail) = extractErrorDetails(e)
+                handleTrackFailureAndMaybeSkip(
+                    track = track,
+                    reason = detail,
+                    isPermanent = isPermanent
+                )
             }
         }
     }
@@ -2741,6 +3167,8 @@ class MuseekController(context: Context) {
         }
         val loadedMediaId = ctrl.currentMediaItem?.mediaId
         if (ctrl.isPlaying || (ctrl.playWhenReady && ctrl.playbackState == Player.STATE_BUFFERING && loadedMediaId == expectedTrack?.id)) {
+            autoSkipTracker.onUserPaused()
+            cancelPlaybackWatchdog()
             retryJob?.cancel()
             pendingAutoResumeTrackId = null
             ctrl.pause()
@@ -2760,6 +3188,11 @@ class MuseekController(context: Context) {
             playTrackInternal(expectedTrack, forceRefresh = isErrorRecovery, isRetry = isErrorRecovery, startPositionMs = resumePos)
         } else {
             MuseekPlaybackService.instance?.acquirePlaybackLocks()
+            if (expectedTrack != null && ctrl.playbackState != Player.STATE_READY) {
+                armPlaybackWatchdog(expectedTrack, isAutoSkip = false)
+            } else {
+                autoSkipTracker.onPlaybackRequested(isAutoSkip = false)
+            }
             ctrl.play()
         }
     }
@@ -2779,19 +3212,24 @@ class MuseekController(context: Context) {
     }
 
     fun nextTrack(wrap: Boolean = true) {
+        nextTrackInternal(wrap = wrap, isAutoSkip = false)
+    }
+
+    private fun nextTrackInternal(wrap: Boolean, isAutoSkip: Boolean) {
         val userQ = _userQueue.value
         val sysQ = _systemQueue.value
         val curUserIdx = userQ.indexOfFirst { it.isCurrent }
         if (curUserIdx >= 0) {
             if (curUserIdx < userQ.lastIndex) {
-                selectQueueItem(userQ[curUserIdx + 1])
+                selectQueueItem(userQ[curUserIdx + 1], isAutoSkip = isAutoSkip)
             } else if (_userQueueRepeat.value) {
-                selectQueueItem(userQ.first())
+                selectQueueItem(userQ.first(), isAutoSkip = isAutoSkip)
             } else if (sysQ.isNotEmpty()) {
                 commitUserQueueFinishedToSystem(
                     stagedTracks = pendingPreShuffledSystem,
                     activeTrack = null,
-                    alreadyPlayingInExo = false
+                    alreadyPlayingInExo = false,
+                    isAutoSkip = isAutoSkip
                 )
             } else {
                 // Last item of User Queue and no System Queue -> finish & clear User Queue
@@ -2802,7 +3240,7 @@ class MuseekController(context: Context) {
 
         // Currently in System Queue: prioritize User Queue if user queued tracks!
         if (userQ.isNotEmpty()) {
-            selectQueueItem(userQ.first())
+            selectQueueItem(userQ.first(), isAutoSkip = isAutoSkip)
             return
         }
 
@@ -2811,9 +3249,9 @@ class MuseekController(context: Context) {
         val nextIdx = curSysIdx + 1
         if (nextIdx >= sysQ.size) {
             if (!wrap) return
-            selectQueueItem(sysQ.first())
+            selectQueueItem(sysQ.first(), isAutoSkip = isAutoSkip)
         } else {
-            selectQueueItem(sysQ[nextIdx])
+            selectQueueItem(sysQ[nextIdx], isAutoSkip = isAutoSkip)
         }
     }
 
@@ -3212,6 +3650,7 @@ class MuseekController(context: Context) {
     }
 
     fun release() {
+        cancelPlaybackWatchdog()
         progressJob?.cancel()
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
